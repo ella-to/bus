@@ -41,6 +41,9 @@ const (
 	// persisted to the events log.
 	busNamespace = "_bus_"
 
+	// DefaultMaxBodySize is the largest accepted publish request body.
+	DefaultMaxBodySize = 8 << 20
+
 	// inboxBufferSize is the per-consumer buffer of pending inbox events.
 	// Inbox consumers are request/reply waiters, so this only needs to
 	// absorb short bursts of replies.
@@ -144,6 +147,8 @@ type Handler struct {
 	// map is built once from the configured namespaces and never written.
 	appendLocks map[string]*sync.Mutex
 
+	maxBodySize int64
+
 	// bufPool recycles scratch buffers used to read records and serialize
 	// events, so the hot paths do not allocate per event.
 	bufPool sync.Pool // *[]byte
@@ -217,8 +222,13 @@ func (h *Handler) appendEvents(ctx context.Context, namespace string, events []E
 func (h *Handler) Put(w http.ResponseWriter, r *http.Request) {
 	defer r.Body.Close()
 
-	body, err := io.ReadAll(r.Body)
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, h.maxBodySize))
 	if err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			http.Error(w, fmt.Sprintf("request body exceeds %d bytes", tooLarge.Limit), http.StatusRequestEntityTooLarge)
+			return
+		}
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
@@ -717,7 +727,33 @@ func (h *Handler) Ack(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusAccepted)
 }
 
-func CreateHandler(logsDirPath string, namespaces []string, secretKey string, blockSize int, dupChecker DuplicateChecker) (*Handler, error) {
+// HandlerOption configures a Handler.
+type HandlerOption func(*handlerConfig)
+
+type handlerConfig struct {
+	maxBodySize int64
+}
+
+func newHandlerConfig(opts []HandlerOption) handlerConfig {
+	cfg := handlerConfig{maxBodySize: DefaultMaxBodySize}
+	for _, opt := range opts {
+		opt(&cfg)
+	}
+	return cfg
+}
+
+// WithMaxBodySize sets the largest accepted publish request body; larger
+// requests get 413. The default is DefaultMaxBodySize.
+func WithMaxBodySize(n int64) HandlerOption {
+	return func(c *handlerConfig) {
+		if n > 0 {
+			c.maxBodySize = n
+		}
+	}
+}
+
+func CreateHandler(logsDirPath string, namespaces []string, secretKey string, blockSize int, dupChecker DuplicateChecker, opts ...HandlerOption) (*Handler, error) {
+
 	{
 		// This block is used to validate the namespaces
 		// and make sure there is no reserved and duplicate namespaces
@@ -763,7 +799,7 @@ func CreateHandler(logsDirPath string, namespaces []string, secretKey string, bl
 		return nil, err
 	}
 
-	return NewHandler(eventStorage, dupChecker), nil
+	return NewHandler(eventStorage, dupChecker, opts...), nil
 }
 
 // DefaultDuplicateChecker remembers up to size keys per subject, for ttl
@@ -808,13 +844,16 @@ func (d *defaultDuplicateChecker) Forget(key string, subject string) {
 	}
 }
 
-func NewHandler(eventLogs *immuta.Storage, dupChecker DuplicateChecker) *Handler {
+func NewHandler(eventLogs *immuta.Storage, dupChecker DuplicateChecker, opts ...HandlerOption) *Handler {
+	cfg := newHandlerConfig(opts)
+
 	appendLocks := make(map[string]*sync.Mutex)
 	for _, namespace := range eventLogs.Namespaces() {
 		appendLocks[namespace] = &sync.Mutex{}
 	}
 
 	h := &Handler{
+		maxBodySize:   cfg.maxBodySize,
 		appendLocks:   appendLocks,
 		mux:           http.NewServeMux(),
 		eventsLog:     eventLogs,

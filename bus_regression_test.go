@@ -585,3 +585,23 @@ func TestPutRejectsUnsafeIdsAndSubjects(t *testing.T) {
 		}
 	}
 }
+
+func TestPutRejectsOversizedBody(t *testing.T) {
+	handler, err := bus.CreateHandler(t.TempDir(), []string{"a"}, "", 0, nil, bus.WithMaxBodySize(1024))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer handler.Close()
+	server := httptest.NewServer(handler)
+	defer server.Close()
+
+	body := `{"subject":"a.b","payload":"` + strings.Repeat("x", 2048) + `"}`
+	resp, err := http.Post(server.URL+"/", "application/json", strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected 413, got %d", resp.StatusCode)
+	}
+}
