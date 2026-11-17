@@ -178,12 +178,13 @@ func getIntValue(value string, defaultValue int) int {
 		return defaultValue
 	}
 
-	v, err := strconv.ParseInt(value, 10, 4)
+	v, err := strconv.Atoi(value)
 	if err != nil {
+		slog.Warn("ignoring invalid integer value", "value", value, "default", defaultValue)
 		return defaultValue
 	}
 
-	return int(v)
+	return v
 }
 
 func getDurationValue(value string, defaultValue time.Duration) time.Duration {
