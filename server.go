@@ -353,7 +353,12 @@ func (h *Handler) appendLocked(namespace string, l *nsLog, events []Event) (firs
 func (h *Handler) Put(w http.ResponseWriter, r *http.Request) {
 	defer r.Body.Close()
 
-	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, h.maxBodySize))
+	// The parsed payload aliases the body; it is serialized into the log
+	// (or the inbox message) before Put returns, so the buffer can be reused.
+	buf := h.getBuf()
+	defer h.putBuf(buf)
+
+	body, err := h.readBody(w, r, buf)
 	if err != nil {
 		var tooLarge *http.MaxBytesError
 		if errors.As(err, &tooLarge) {
@@ -374,6 +379,32 @@ func (h *Handler) Put(w http.ResponseWriter, r *http.Request) {
 		h.putBatch(w, r, trimmed)
 	} else {
 		h.putSingle(w, r, trimmed)
+	}
+}
+
+// readBody reads the request body into buf, bounded by maxBodySize.
+func (h *Handler) readBody(w http.ResponseWriter, r *http.Request, buf *[]byte) ([]byte, error) {
+	b := (*buf)[:0]
+	if n := r.ContentLength; n > 0 && n <= h.maxBodySize {
+		// one extra byte so EOF is seen without growing the buffer
+		b = slices.Grow(b, int(n)+1)
+	}
+
+	body := http.MaxBytesReader(w, r.Body, h.maxBodySize)
+	for {
+		if len(b) == cap(b) {
+			b = slices.Grow(b, max(512, cap(b)))
+		}
+		n, err := body.Read(b[len(b):cap(b)])
+		b = b[:len(b)+n]
+		if errors.Is(err, io.EOF) {
+			*buf = b
+			return b, nil
+		}
+		if err != nil {
+			*buf = b
+			return nil, err
+		}
 	}
 }
 
@@ -534,9 +565,12 @@ func (h *Handler) putSingle(w http.ResponseWriter, r *http.Request, body []byte)
 		}
 	}
 
-	w.Header().Set(HeaderEventId, event.Id)
-	w.Header().Set(HeaderEventCreatedAt, event.CreatedAt.Format(time.RFC3339Nano))
-	w.Header().Set(HeaderEventIndex, strconv.FormatInt(eventIndex, 10))
+	// assign with pre-canonicalized keys: Set would canonicalize (and
+	// allocate) the upper-case header names on every request
+	hdr := w.Header()
+	hdr[canonicalEventId] = []string{event.Id}
+	hdr[canonicalEventCreatedAt] = []string{event.CreatedAt.Format(time.RFC3339Nano)}
+	hdr[canonicalEventIndex] = []string{strconv.FormatInt(eventIndex, 10)}
 	w.WriteHeader(http.StatusAccepted)
 }
 
@@ -588,13 +622,16 @@ func (h *Handler) Get(w http.ResponseWriter, r *http.Request) {
 		start = lastEventId
 	}
 
-	logger.InfoContext(ctx, "new consumer", "id", id, "subject", subject, "start", start, "ack", ack, "redelivery", redelivery, "redelivery_count", redeliveryCount)
-	defer logger.InfoContext(ctx, "consumer closed", "id", id)
-
 	if namespace == busNamespace {
+		// one inbox consumer per request/reply call: keep it out of info logs
+		logger.DebugContext(ctx, "new inbox consumer", "id", id, "subject", subject)
 		h.getInbox(w, r, id, subject)
+		logger.DebugContext(ctx, "inbox consumer closed", "id", id)
 		return
 	}
+
+	logger.InfoContext(ctx, "new consumer", "id", id, "subject", subject, "start", start, "ack", ack, "redelivery", redelivery, "redelivery_count", redeliveryCount)
+	defer logger.InfoContext(ctx, "consumer closed", "id", id)
 
 	if !h.hasNamespace(namespace) {
 		http.Error(w, fmt.Sprintf("%s: %s", errUnknownNamespace, namespace), http.StatusNotFound)
@@ -626,7 +663,7 @@ func (h *Handler) Get(w http.ResponseWriter, r *http.Request) {
 	stream := h.eventsLog.Stream(ctx, namespace, startPos)
 	defer stream.Done()
 
-	w.Header().Set(HeaderConsumerId, id)
+	w.Header()[canonicalConsumerId] = []string{id}
 
 	pusher, err := sse.CreateHttpPusher(w, sse.WithHttpPusherPingDuration(DefaultSsePingTimeout))
 	if err != nil {
@@ -797,7 +834,7 @@ func (h *Handler) getInbox(w http.ResponseWriter, r *http.Request, id string, su
 	ch := h.inbox.subscribe(subject)
 	defer h.inbox.unsubscribe(subject, ch)
 
-	w.Header().Set(HeaderConsumerId, id)
+	w.Header()[canonicalConsumerId] = []string{id}
 
 	pusher, err := sse.CreateHttpPusher(w, sse.WithHttpPusherPingDuration(DefaultSsePingTimeout))
 	if err != nil {
@@ -1038,15 +1075,27 @@ func NewHandler(eventLogs *immuta.Storage, dupChecker DuplicateChecker, opts ...
 	return h
 }
 
-func corsMiddleware(next http.HandlerFunc) http.HandlerFunc {
-	allowHeaders := "Content-Type, " + HeaderEventId + ", " + HeaderEventCreatedAt + ", " + HeaderEventIndex + ", " + HeaderConsumerId
-	exposeHeaders := HeaderEventId + ", " + HeaderEventCreatedAt + ", " + HeaderEventIndex + ", " + HeaderConsumerId
+var (
+	canonicalEventId        = http.CanonicalHeaderKey(HeaderEventId)
+	canonicalEventCreatedAt = http.CanonicalHeaderKey(HeaderEventCreatedAt)
+	canonicalEventIndex     = http.CanonicalHeaderKey(HeaderEventIndex)
+	canonicalConsumerId     = http.CanonicalHeaderKey(HeaderConsumerId)
 
+	// shared, never mutated: Header.Set replaces and Header.Add reallocates
+	// (every slice has len == cap)
+	corsAllowOrigin   = []string{"*"}
+	corsAllowMethods  = []string{"GET, POST, PUT, OPTIONS"}
+	corsAllowHeaders  = []string{"Content-Type, " + HeaderEventId + ", " + HeaderEventCreatedAt + ", " + HeaderEventIndex + ", " + HeaderConsumerId}
+	corsExposeHeaders = []string{HeaderEventId + ", " + HeaderEventCreatedAt + ", " + HeaderEventIndex + ", " + HeaderConsumerId}
+)
+
+func corsMiddleware(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Access-Control-Allow-Origin", "*")
-		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", allowHeaders)
-		w.Header().Set("Access-Control-Expose-Headers", exposeHeaders)
+		hdr := w.Header()
+		hdr["Access-Control-Allow-Origin"] = corsAllowOrigin
+		hdr["Access-Control-Allow-Methods"] = corsAllowMethods
+		hdr["Access-Control-Allow-Headers"] = corsAllowHeaders
+		hdr["Access-Control-Expose-Headers"] = corsExposeHeaders
 
 		if r.Method == "OPTIONS" {
 			w.WriteHeader(http.StatusNoContent)

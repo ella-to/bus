@@ -17,5 +17,10 @@ func newConsumerId() string {
 }
 
 func newId(prefix string) string {
-	return prefix + xid.New().String()
+	// build prefix + 20 encoded bytes in one allocation
+	var buf [32]byte
+	b := append(buf[:0], prefix...)
+	b = append(b, make([]byte, 20)...)
+	xid.New().Encode(b[len(prefix):])
+	return string(b)
 }
