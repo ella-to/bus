@@ -1,6 +1,8 @@
 package bus
 
 import (
+	"context"
+	"ella.to/immuta"
 	"encoding/json"
 	"testing"
 	"time"
@@ -144,4 +146,26 @@ func TestParseStringUnicodeEscapes(t *testing.T) {
 			t.Fatalf("%s: expected %q, got %q", tc.input, tc.want, got)
 		}
 	}
+}
+
+// BenchmarkAppendEventsParallel measures the server-side append path without
+// HTTP in front of it.
+func BenchmarkAppendEventsParallel(b *testing.B) {
+	storage, err := immuta.New(immuta.WithLogsDirPath(b.TempDir()), immuta.WithNamespaces("a"))
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer storage.Close()
+	h := NewHandler(storage, nil)
+
+	event := Event{Id: "e_d0b8r0bmgk01aaa0ab0g", Subject: "a.b.c", CreatedAt: time.Now(), Payload: []byte(`{"n":1}`)}
+
+	b.ReportAllocs()
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			if _, err := h.appendEvents(context.Background(), "a", []Event{event}); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
 }

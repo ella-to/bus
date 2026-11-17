@@ -303,3 +303,29 @@ func TestMillionEventsDelivery(t *testing.T) {
 		t.Fatalf("expected %d events, got %d", total, count)
 	}
 }
+
+// BenchmarkPutParallelDurable publishes concurrently with an fsync per
+// commit, where batching concurrent publishes into one commit matters most.
+func BenchmarkPutParallelDurable(b *testing.B) {
+	handler, err := bus.CreateHandler(b.TempDir(), []string{"a"}, "", 0, nil, bus.WithSyncOnSave(true))
+	if err != nil {
+		b.Fatal(err)
+	}
+	server := httptest.NewServer(handler)
+	b.Cleanup(func() {
+		handler.Close()
+		server.Close()
+	})
+	client := bus.NewClient(server.URL)
+	ctx := context.Background()
+
+	b.ReportAllocs()
+	b.SetParallelism(4)
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			if err := client.Put(ctx, bus.WithSubject("a.b.c"), bus.WithData(`{"n":1}`)).Error(); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+}

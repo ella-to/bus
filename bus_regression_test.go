@@ -605,3 +605,63 @@ func TestPutRejectsOversizedBody(t *testing.T) {
 		t.Fatalf("expected 413, got %d", resp.StatusCode)
 	}
 }
+
+// Concurrent publishes with group commit: every event is stored once, in a
+// consistent order, and each request gets its own index.
+func TestGroupCommitConcurrentPuts(t *testing.T) {
+	handler, err := bus.CreateHandler(t.TempDir(), []string{"a"}, "", 0, nil, bus.WithGroupCommit(true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer handler.Close()
+	server := httptest.NewServer(handler)
+	defer server.Close()
+	client := bus.NewClient(server.URL)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	const writers, perWriter = 16, 50
+	indexes := make(chan int64, writers*perWriter)
+	errs := make(chan error, writers)
+	for w := range writers {
+		go func() {
+			for i := range perWriter {
+				resp := client.Put(ctx, bus.WithSubject("a.b"), bus.WithData(fmt.Sprintf(`{"w":%d,"i":%d}`, w, i)))
+				if resp.Error() != nil {
+					errs <- resp.Error()
+					return
+				}
+				indexes <- resp.Index
+			}
+			errs <- nil
+		}()
+	}
+	for range writers {
+		if err := <-errs; err != nil {
+			t.Fatal(err)
+		}
+	}
+	close(indexes)
+	seen := map[int64]bool{}
+	for idx := range indexes {
+		if seen[idx] {
+			t.Fatalf("index %d returned twice", idx)
+		}
+		seen[idx] = true
+	}
+
+	got := map[string]bool{}
+	for event, err := range client.Get(ctx, bus.WithSubject("a.b"), bus.WithStartFrom(bus.StartOldest)) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got[string(event.Payload)] {
+			t.Fatalf("event %s delivered twice", event.Payload)
+		}
+		got[string(event.Payload)] = true
+		if len(got) == writers*perWriter {
+			return
+		}
+	}
+}
