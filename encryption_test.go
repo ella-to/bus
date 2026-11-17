@@ -597,3 +597,40 @@ func BenchmarkEncryption_Overhead(b *testing.B) {
 		})
 	}
 }
+
+// The record codec and the streaming transformers share one on-disk format.
+func TestEncryption_RecordCodecMatchesStream(t *testing.T) {
+	enc := NewEncryption("secret", 7)
+	for _, n := range []int{0, 1, 7, 8, 100} {
+		plain := bytes.Repeat([]byte("p"), n)
+
+		streamed, err := enc.Encode(bytes.NewReader(plain))
+		if err != nil {
+			t.Fatal(err)
+		}
+		cipher, err := io.ReadAll(streamed)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := enc.DecodeRecord(nil, cipher)
+		if err != nil || !bytes.Equal(got, plain) {
+			t.Fatalf("n=%d: DecodeRecord(Encode) mismatch: %v", n, err)
+		}
+
+		recorded, err := enc.EncodeRecord(nil, plain)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(recorded) != len(cipher) {
+			t.Fatalf("n=%d: codec size %d, stream size %d", n, len(recorded), len(cipher))
+		}
+		decoded, err := enc.Decode(bytes.NewReader(recorded))
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err = io.ReadAll(decoded)
+		if err != nil || !bytes.Equal(got, plain) {
+			t.Fatalf("n=%d: Decode(EncodeRecord) mismatch: %v", n, err)
+		}
+	}
+}

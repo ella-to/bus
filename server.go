@@ -456,9 +456,6 @@ func (h *Handler) Get(w http.ResponseWriter, r *http.Request) {
 	}
 	defer pusher.Close()
 
-	buf := h.getBuf()
-	defer h.putBuf(buf)
-
 	// reusable timer for manual-ack redelivery waits
 	var ackTimer *time.Timer
 	defer func() {
@@ -470,24 +467,14 @@ func (h *Handler) Get(w http.ResponseWriter, r *http.Request) {
 	var scanned int64
 
 	for {
-		rd, size, err := stream.Next(ctx)
+		// record is only valid until the next call
+		record, _, err := stream.NextBytes(ctx)
 		if errors.Is(err, context.Canceled) || errors.Is(err, immuta.ErrStorageClosed) {
 			// the client has closed the connection or the server is shutting down
 			return
 		} else if err != nil {
 			_ = pusher.Push(newSseError(err))
 			return
-		}
-
-		if int64(cap(*buf)) < size {
-			*buf = make([]byte, size)
-		}
-		record := (*buf)[:size]
-		_, err = io.ReadFull(rd, record)
-		rd.Done()
-		if err != nil {
-			_ = pusher.Push(newSseError(err))
-			continue
 		}
 
 		eventId, eventSubject, err := extractIdSubject(record)
@@ -717,9 +704,14 @@ func CreateHandler(logsDirPath string, namespaces []string, secretKey string, bl
 	}
 
 	if secretKey != "" {
+		if blockSize <= 0 {
+			return nil, errors.New("block size must be greater than zero when a secret key is set")
+		}
+		// a whole-record codec reports the decrypted size to readers and
+		// writes each record with one syscall; the on-disk format is the same
+		// as the streaming Encode/Decode transformers
 		encryption := NewEncryption(secretKey, blockSize)
-		immutaOpts = append(immutaOpts, immuta.WithWriteTransform(encryption.Encode))
-		immutaOpts = append(immutaOpts, immuta.WithReadTransform(encryption.Decode))
+		immutaOpts = append(immutaOpts, immuta.WithCodec(encryption.EncodeRecord, encryption.DecodeRecord))
 	}
 
 	eventStorage, err := immuta.New(immutaOpts...)
