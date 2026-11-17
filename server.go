@@ -36,6 +36,11 @@ const (
 const (
 	DefaultSsePingTimeout = 30 * time.Second
 
+	// DefaultSseWriteTimeout bounds every write to a consumer, so one that
+	// stops reading without closing its connection is dropped instead of
+	// holding its handler forever.
+	DefaultSseWriteTimeout = time.Minute
+
 	// busNamespace is the reserved namespace used for ephemeral inbox
 	// subjects (request/reply and confirm). Events published to it are
 	// routed in memory to currently connected consumers and are NOT
@@ -721,7 +726,10 @@ func (h *Handler) Get(w http.ResponseWriter, r *http.Request) {
 
 	w.Header()[canonicalConsumerId] = []string{id}
 
-	pusher, err := sse.CreateHttpPusher(w, sse.WithHttpPusherPingDuration(DefaultSsePingTimeout))
+	pusher, err := sse.CreateHttpPusher(w,
+		sse.WithHttpPusherPingDuration(DefaultSsePingTimeout),
+		sse.WithHttpPusherWriteTimeout(DefaultSseWriteTimeout),
+	)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -914,7 +922,10 @@ func (h *Handler) getInbox(w http.ResponseWriter, r *http.Request, id string, su
 
 	w.Header()[canonicalConsumerId] = []string{id}
 
-	pusher, err := sse.CreateHttpPusher(w, sse.WithHttpPusherPingDuration(DefaultSsePingTimeout))
+	pusher, err := sse.CreateHttpPusher(w,
+		sse.WithHttpPusherPingDuration(DefaultSsePingTimeout),
+		sse.WithHttpPusherWriteTimeout(DefaultSseWriteTimeout),
+	)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
