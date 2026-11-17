@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -89,7 +88,7 @@ func ServerCommand() *cli.Command {
 				return fmt.Errorf("no namespaces provided")
 			}
 
-			if err := os.MkdirAll(filepath.Base(path), os.ModePerm); err != nil {
+			if err := os.MkdirAll(path, os.ModePerm); err != nil {
 				return err
 			}
 
