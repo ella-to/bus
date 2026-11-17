@@ -137,10 +137,10 @@ type Handler struct {
 	dupChecker DuplicateChecker
 	inbox      *inbox
 
-	// waitingAckMap holds one channel per in-flight manual-ack delivery,
-	// keyed by consumerId-eventId. Guarded by ackMu.
-	ackMu         sync.Mutex
-	waitingAckMap map[string]chan struct{}
+	// ackSlots holds one *ackSlot per connected manual-ack consumer, keyed
+	// by consumer id. Entries are written once per connection and read on
+	// every ack.
+	ackSlots sync.Map
 
 	// appendLocks serializes appends per namespace: immuta's Append/Save
 	// pair is single-writer. Different namespaces append in parallel. The
@@ -510,13 +510,20 @@ func (h *Handler) Get(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// reusable timer for manual-ack redelivery waits
+	// reusable timer and ack slot for manual-ack deliveries
 	var ackTimer *time.Timer
 	defer func() {
 		if ackTimer != nil {
 			ackTimer.Stop()
 		}
 	}()
+
+	var slot *ackSlot
+	if ack == AckManual {
+		slot = &ackSlot{ch: make(chan string, ackSlotBuffer)}
+		h.ackSlots.Store(id, slot)
+		defer h.ackSlots.Delete(id)
+	}
 
 	var scanned int64
 
@@ -569,20 +576,32 @@ func (h *Handler) Get(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 
-		if !h.deliverManualAck(ctx, pusher, msg, id, eventId, eventSubject, redelivery, redeliveryCount, &ackTimer) {
+		if !deliverManualAck(ctx, pusher, msg, slot, id, eventId, eventSubject, redelivery, redeliveryCount, &ackTimer) {
 			return
 		}
 	}
 }
 
+// ackSlotBuffer bounds the acks queued for one consumer. A manual-ack
+// consumer has one event in flight, so only late duplicates of earlier acks
+// can queue up behind the current one.
+const ackSlotBuffer = 8
+
+// ackSlot receives the event ids acked by one manual-ack consumer.
+type ackSlot struct {
+	ch chan string
+}
+
 // deliverManualAck pushes msg and waits for the consumer's ack, redelivering
 // on timeout up to redeliveryCount attempts (or indefinitely if
 // redeliveryCount <= 0). It reports whether the consumer connection is still
-// usable.
-func (h *Handler) deliverManualAck(
+// usable. The slot stays registered across attempts, so an ack that arrives
+// between two attempts is not lost.
+func deliverManualAck(
 	ctx context.Context,
 	pusher sse.Pusher,
 	msg *sse.Message,
+	slot *ackSlot,
 	consumerId string,
 	eventId string,
 	eventSubject string,
@@ -590,21 +609,11 @@ func (h *Handler) deliverManualAck(
 	redeliveryCount int,
 	ackTimer **time.Timer,
 ) bool {
-	key := getAckKey(consumerId, eventId)
 	limited := redeliveryCount > 0
 
 	for attempt := 1; ; attempt++ {
-		// a fresh channel is registered before every attempt: the previous
-		// attempt's channel was removed on timeout, and an ack that raced
-		// the timeout must still be able to find an entry to close.
-		ch := make(chan struct{})
-		h.ackMu.Lock()
-		h.waitingAckMap[key] = ch
-		h.ackMu.Unlock()
-
 		if err := pusher.Push(msg); err != nil {
 			logger.WarnContext(ctx, "failed to push sse message to consumer", "error", err, "event_id", eventId, "consumer_id", consumerId)
-			h.removeAck(key)
 			return false
 		}
 
@@ -614,35 +623,34 @@ func (h *Handler) deliverManualAck(
 			(*ackTimer).Reset(redelivery)
 		}
 
-		select {
-		case <-ctx.Done():
-			(*ackTimer).Stop()
-			h.removeAck(key)
-			return false
+	wait:
+		for {
+			select {
+			case <-ctx.Done():
+				(*ackTimer).Stop()
+				return false
 
-		case <-ch:
-			// acked; the entry was already removed by the Ack handler
-			(*ackTimer).Stop()
-			logger.DebugContext(ctx, "received ack", "consumer_id", consumerId, "event_id", eventId)
-			return true
-
-		case <-(*ackTimer).C:
-			h.removeAck(key)
-
-			if limited && attempt >= redeliveryCount {
-				logger.WarnContext(ctx, "redelivery count exceeded, dropping event", "consumer_id", consumerId, "event_id", eventId, "subject", eventSubject)
+			case acked := <-slot.ch:
+				if acked != eventId {
+					// a late duplicate ack of an earlier event
+					continue
+				}
+				(*ackTimer).Stop()
+				logger.DebugContext(ctx, "received ack", "consumer_id", consumerId, "event_id", eventId)
 				return true
+
+			case <-(*ackTimer).C:
+				break wait
 			}
-
-			logger.WarnContext(ctx, "redelivery", "consumer_id", consumerId, "event_id", eventId, "subject", eventSubject, "redelivery_attempt_count", attempt)
 		}
-	}
-}
 
-func (h *Handler) removeAck(key string) {
-	h.ackMu.Lock()
-	delete(h.waitingAckMap, key)
-	h.ackMu.Unlock()
+		if limited && attempt >= redeliveryCount {
+			logger.WarnContext(ctx, "redelivery count exceeded, dropping event", "consumer_id", consumerId, "event_id", eventId, "subject", eventSubject)
+			return true
+		}
+
+		logger.WarnContext(ctx, "redelivery", "consumer_id", consumerId, "event_id", eventId, "subject", eventSubject, "redelivery_attempt_count", attempt)
+	}
 }
 
 // getInbox streams in-memory inbox events (_bus_.* subjects) to the consumer.
@@ -709,19 +717,17 @@ func (h *Handler) Ack(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	key := getAckKey(consumerId, eventId)
-
-	h.ackMu.Lock()
-	ch, ok := h.waitingAckMap[key]
-	if ok {
-		delete(h.waitingAckMap, key)
+	v, ok := h.ackSlots.Load(consumerId)
+	if !ok {
+		logger.WarnContext(ctx, "ack for an unknown consumer", "consumer_id", consumerId, "event_id", eventId)
+		w.WriteHeader(http.StatusAccepted)
+		return
 	}
-	h.ackMu.Unlock()
 
-	if ok {
-		close(ch)
-	} else {
-		logger.WarnContext(ctx, "failed to find ack channel key", "consumer_id", consumerId, "event_id", eventId)
+	select {
+	case v.(*ackSlot).ch <- eventId:
+	default:
+		logger.WarnContext(ctx, "too many pending acks, dropping ack", "consumer_id", consumerId, "event_id", eventId)
 	}
 
 	w.WriteHeader(http.StatusAccepted)
@@ -864,13 +870,12 @@ func NewHandler(eventLogs *immuta.Storage, dupChecker DuplicateChecker, opts ...
 	}
 
 	h := &Handler{
-		maxBodySize:   cfg.maxBodySize,
-		appendLocks:   appendLocks,
-		mux:           http.NewServeMux(),
-		eventsLog:     eventLogs,
-		waitingAckMap: make(map[string]chan struct{}),
-		dupChecker:    dupChecker,
-		inbox:         newInbox(),
+		maxBodySize: cfg.maxBodySize,
+		appendLocks: appendLocks,
+		mux:         http.NewServeMux(),
+		eventsLog:   eventLogs,
+		dupChecker:  dupChecker,
+		inbox:       newInbox(),
 	}
 
 	// Wrap handlers with CORS middleware
@@ -1061,10 +1066,6 @@ func skipJSONValue(b []byte) (int, error) {
 		}
 		return pos, nil
 	}
-}
-
-func getAckKey(consumerId, eventId string) string {
-	return consumerId + "-" + eventId
 }
 
 func defaultString(s string, def string) string {
