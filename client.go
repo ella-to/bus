@@ -54,7 +54,7 @@ func (c *Client) Put(ctx context.Context, opts ...PutOpt) *Response {
 		}
 
 		url := c.host + "/"
-		req, err := http.NewRequest(http.MethodPost, url, bytes.NewReader(body))
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
 		if err != nil {
 			return &Response{err: err}
 		}
@@ -280,7 +280,7 @@ func (c *Client) Ack(ctx context.Context, consumerId string, eventId string) err
 	qs.Set("event_id", eventId)
 	addr.RawQuery = qs.Encode()
 
-	req, err := http.NewRequest(http.MethodPut, addr.String(), nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, addr.String(), nil)
 	if err != nil {
 		return err
 	}
