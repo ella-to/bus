@@ -146,6 +146,7 @@ type Handler struct {
 	// pair is single-writer. Different namespaces append in parallel. The
 	// map is built once from the configured namespaces and never written.
 	appendLocks map[string]*sync.Mutex
+	namespaces  []string // sorted keys of appendLocks
 
 	maxBodySize int64
 
@@ -154,7 +155,15 @@ type Handler struct {
 	bufPool sync.Pool // *[]byte
 }
 
+// Close closes the events log. It waits for in-flight appends: every
+// namespace lock is taken, in sorted order so concurrent calls cannot
+// deadlock.
 func (h *Handler) Close() error {
+	for _, namespace := range h.namespaces {
+		mu := h.appendLocks[namespace]
+		mu.Lock()
+		defer mu.Unlock()
+	}
 	return h.eventsLog.Close()
 }
 
@@ -864,14 +873,16 @@ func (d *defaultDuplicateChecker) Forget(key string, subject string) {
 func NewHandler(eventLogs *immuta.Storage, dupChecker DuplicateChecker, opts ...HandlerOption) *Handler {
 	cfg := newHandlerConfig(opts)
 
-	appendLocks := make(map[string]*sync.Mutex)
-	for _, namespace := range eventLogs.Namespaces() {
+	namespaces := eventLogs.Namespaces()
+	appendLocks := make(map[string]*sync.Mutex, len(namespaces))
+	for _, namespace := range namespaces {
 		appendLocks[namespace] = &sync.Mutex{}
 	}
 
 	h := &Handler{
 		maxBodySize: cfg.maxBodySize,
 		appendLocks: appendLocks,
+		namespaces:  namespaces,
 		mux:         http.NewServeMux(),
 		eventsLog:   eventLogs,
 		dupChecker:  dupChecker,
