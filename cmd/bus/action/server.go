@@ -112,17 +112,23 @@ func ServerCommand() *cli.Command {
 			signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
 
 			// Goroutine to start the server
+			listenErr := make(chan error, 1)
 			go func() {
 				fmt.Printf(logo, bus.Version, bus.GitCommit)
 				slog.InfoContext(ctx, "server started", "address", addr, "namespaces", namespaces, "events_log_file", path, "log_level", logLevel.String())
 
-				if listenErr := server.ListenAndServe(); listenErr != nil && !errors.Is(err, http.ErrServerClosed) {
-					slog.ErrorContext(ctx, "failed to start server", "error", err)
+				if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+					listenErr <- err
 				}
 			}()
 
-			// Wait for interrupt signal (Ctrl+C)
-			<-stop
+			// Wait for an interrupt signal (Ctrl+C) or a failure to listen
+			select {
+			case <-stop:
+			case err := <-listenErr:
+				_ = handler.Close()
+				return fmt.Errorf("failed to start server: %w", err)
+			}
 			slog.InfoContext(ctx, "Shutting down server...")
 
 			// closes all the streams and causes all connected clients to disconnect
