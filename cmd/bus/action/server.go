@@ -67,6 +67,15 @@ func ServerCommand() *cli.Command {
 				Usage: `TTL for duplicate checker cache items (0 for no TTL)`,
 				Value: 0,
 			},
+			&cli.BoolFlag{
+				Name:  "sync",
+				Usage: `fsync the events log before acknowledging a publish (durable across power loss, slower)`,
+			},
+			&cli.IntFlag{
+				Name:  "max-body-size",
+				Usage: `largest accepted publish request body in bytes`,
+				Value: bus.DefaultMaxBodySize,
+			},
 		},
 		Action: func(ctx context.Context, cmd *cli.Command) error {
 			logLevel := getLogLevel(getValue(os.Getenv("BUS_LOG_LEVEL"), "INFO"))
@@ -77,6 +86,8 @@ func ServerCommand() *cli.Command {
 			blockSize := getIntValue(os.Getenv("BUS_BLOCK_SIZE"), cmd.Int("block-size"))
 			dupCacheSize := getIntValue(os.Getenv("BUS_DUP_SIZE"), cmd.Int("dup-size"))
 			dupCacheTTL := getDurationValue(os.Getenv("BUS_DUP_TTL"), cmd.Duration("dup-ttl"))
+			syncOnSave := getBoolValue(os.Getenv("BUS_SYNC"), cmd.Bool("sync"))
+			maxBodySize := getIntValue(os.Getenv("BUS_MAX_BODY_SIZE"), cmd.Int("max-body-size"))
 
 			if len(namespaces) == 0 {
 				return errors.New("no namespaces provided")
@@ -97,7 +108,10 @@ func ServerCommand() *cli.Command {
 				dupChecker = bus.DefaultDuplicateChecker(dupCacheSize, dupCacheTTL)
 			}
 
-			handler, err := bus.CreateHandler(path, namespaces, secretKey, blockSize, dupChecker)
+			handler, err := bus.CreateHandler(path, namespaces, secretKey, blockSize, dupChecker,
+				bus.WithSyncOnSave(syncOnSave),
+				bus.WithMaxBodySize(int64(maxBodySize)),
+			)
 			if err != nil {
 				return err
 			}
@@ -115,7 +129,7 @@ func ServerCommand() *cli.Command {
 			listenErr := make(chan error, 1)
 			go func() {
 				fmt.Printf(logo, bus.Version, bus.GitCommit)
-				slog.InfoContext(ctx, "server started", "address", addr, "namespaces", namespaces, "events_log_file", path, "log_level", logLevel.String())
+				slog.InfoContext(ctx, "server started", "address", addr, "namespaces", namespaces, "events_log_file", path, "log_level", logLevel.String(), "sync", syncOnSave)
 
 				if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 					listenErr <- err
@@ -186,6 +200,20 @@ func getIntValue(value string, defaultValue int) int {
 	v, err := strconv.Atoi(value)
 	if err != nil {
 		slog.Warn("ignoring invalid integer value", "value", value, "default", defaultValue)
+		return defaultValue
+	}
+
+	return v
+}
+
+func getBoolValue(value string, defaultValue bool) bool {
+	if value == "" {
+		return defaultValue
+	}
+
+	v, err := strconv.ParseBool(value)
+	if err != nil {
+		slog.Warn("ignoring invalid boolean value", "value", value, "default", defaultValue)
 		return defaultValue
 	}
 

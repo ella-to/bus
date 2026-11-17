@@ -732,6 +732,7 @@ type HandlerOption func(*handlerConfig)
 
 type handlerConfig struct {
 	maxBodySize int64
+	syncOnSave  bool
 }
 
 func newHandlerConfig(opts []HandlerOption) handlerConfig {
@@ -752,7 +753,16 @@ func WithMaxBodySize(n int64) HandlerOption {
 	}
 }
 
+// WithSyncOnSave makes every accepted publish durable: the log is fsynced
+// before the request is acknowledged. Only used by CreateHandler.
+func WithSyncOnSave(enabled bool) HandlerOption {
+	return func(c *handlerConfig) {
+		c.syncOnSave = enabled
+	}
+}
+
 func CreateHandler(logsDirPath string, namespaces []string, secretKey string, blockSize int, dupChecker DuplicateChecker, opts ...HandlerOption) (*Handler, error) {
+	cfg := newHandlerConfig(opts)
 
 	{
 		// This block is used to validate the namespaces
@@ -781,6 +791,7 @@ func CreateHandler(logsDirPath string, namespaces []string, secretKey string, bl
 		immuta.WithReaderCount(16),
 		immuta.WithFastWrite(true),
 		immuta.WithNamespaces(namespaces...),
+		immuta.WithSyncOnSave(cfg.syncOnSave),
 	}
 
 	if secretKey != "" {

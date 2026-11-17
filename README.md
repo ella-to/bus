@@ -270,6 +270,8 @@ err := client.Put(ctx,
 | `BUS_BLOCK_SIZE` | Encryption block size | `4096` |
 | `BUS_DUP_SIZE` | Duplicate cache size (0 to disable) | `1000` |
 | `BUS_DUP_TTL` | Duplicate cache TTL duration | `0` (no TTL) |
+| `BUS_SYNC` | Fsync the log before acknowledging a publish (`--sync`). Survives power loss, costs one fsync per commit | `false` |
+| `BUS_MAX_BODY_SIZE` | Largest accepted publish body in bytes (`--max-body-size`); larger requests get `413` | `8388608` |
 | `BUS_LOG_LEVEL` | Log level: `DEBUG`, `INFO`, `WARN`, `ERROR` | `INFO` |
 
 ### Namespaces
