@@ -749,6 +749,7 @@ func (h *Handler) Get(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var scanned int64
+	matcher := compileSubject(subject)
 
 	for {
 		// record is only valid until the next call
@@ -781,7 +782,7 @@ func (h *Handler) Get(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 
-		if !MatchSubject(eventSubject, subject) {
+		if !matcher.match(eventSubject) {
 			continue
 		}
 

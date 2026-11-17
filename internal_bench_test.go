@@ -210,3 +210,16 @@ func TestTryParseEventPayloadBoundaries(t *testing.T) {
 		t.Fatalf("truncated payload: expected io.ErrUnexpectedEOF, got %v", err)
 	}
 }
+
+func TestCompiledSubjectMatchesMatchSubject(t *testing.T) {
+	subjects := []string{"a", "a.b", "a.b.c", "a.b.c.d", "a.bc", "a.c", "ab.c", "a.b.cd", "b.b.c"}
+	patterns := []string{"a.b", "a.b.c", "a.>", "a.b.>", "a.*", "a.*.c", "a.*.>", "a.b.*", "ab.>", "a.bc.>"}
+	for _, p := range patterns {
+		m := compileSubject(p)
+		for _, s := range subjects {
+			if got, want := m.match(s), MatchSubject(s, p); got != want {
+				t.Errorf("pattern %q subject %q: compiled %v, MatchSubject %v", p, s, got, want)
+			}
+		}
+	}
+}

@@ -2,6 +2,7 @@ package bus
 
 import (
 	"errors"
+	"strings"
 	"unicode"
 )
 
@@ -112,4 +113,44 @@ func ValidateSubject(subject string) error {
 	}
 
 	return nil
+}
+
+// subjectMatcher is a pattern classified once, so the per-event check is
+// usually a string comparison instead of a token walk.
+type subjectMatcher struct {
+	kind    matchKind
+	pattern string
+	prefix  string // for matchPrefix: the pattern without its trailing ">"
+}
+
+type matchKind uint8
+
+const (
+	matchGeneral matchKind = iota
+	matchExact             // no wildcards
+	matchPrefix            // literal tokens followed by ".>"
+)
+
+func compileSubject(pattern string) subjectMatcher {
+	wildcard := strings.IndexAny(pattern, "*>")
+	switch {
+	case wildcard < 0:
+		return subjectMatcher{kind: matchExact, pattern: pattern}
+	case strings.HasSuffix(pattern, ".>") && wildcard == len(pattern)-1:
+		return subjectMatcher{kind: matchPrefix, pattern: pattern, prefix: pattern[:len(pattern)-1]}
+	default:
+		return subjectMatcher{kind: matchGeneral, pattern: pattern}
+	}
+}
+
+func (m subjectMatcher) match(subject string) bool {
+	switch m.kind {
+	case matchExact:
+		return subject == m.pattern
+	case matchPrefix:
+		// "a.b.>" matches "a.b" itself and anything under "a.b."
+		return strings.HasPrefix(subject, m.prefix) || subject == m.prefix[:len(m.prefix)-1]
+	default:
+		return MatchSubject(subject, m.pattern)
+	}
 }
