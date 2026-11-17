@@ -660,10 +660,25 @@ func (e *Event) validate() error {
 		return errors.New("subject should not have * or >")
 	}
 
+	if err := ValidateSubject(e.Subject); err != nil {
+		return err
+	}
+
 	// simple validation for response subject
 	if e.ResponseSubject != "" {
 		if strings.Contains(e.ResponseSubject, "*") || strings.Contains(e.ResponseSubject, ">") {
 			return errors.New("response subject should not have * or >")
+		}
+		if err := ValidateSubject(e.ResponseSubject); err != nil {
+			return fmt.Errorf("response subject: %w", err)
+		}
+	}
+
+	// the id is sent as the SSE id field, where a line break would end the
+	// field and inject arbitrary frames
+	for i := 0; i < len(e.Id); i++ {
+		if c := e.Id[i]; c < 0x20 || c == 0x7f {
+			return errors.New("id should not contain control characters")
 		}
 	}
 

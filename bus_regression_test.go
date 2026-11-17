@@ -554,3 +554,34 @@ func TestRejectedBatchDoesNotBurnKeys(t *testing.T) {
 		t.Fatalf("expected 409 for a real duplicate, got %d", code)
 	}
 }
+
+// Ids with line breaks injected SSE frames, and subjects that consumers
+// could never subscribe to were accepted.
+func TestPutRejectsUnsafeIdsAndSubjects(t *testing.T) {
+	handler, err := bus.CreateHandler(t.TempDir(), []string{"a"}, "", 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer handler.Close()
+	server := httptest.NewServer(handler)
+	defer server.Close()
+
+	for _, body := range []string{
+		`{"id":"e_x\nevent: error\ndata: injected","subject":"a.b","payload":1}`,
+		`{"id":"e_x\r","subject":"a.b","payload":1}`,
+		`{"subject":"a..b","payload":1}`,
+		`{"subject":"a.b ","payload":1}`,
+		`{"subject":"a.","payload":1}`,
+		`{"subject":"a.b","response_subject":"_bus_..x","payload":1}`,
+		`[{"subject":"a..b","payload":1}]`,
+	} {
+		resp, err := http.Post(server.URL+"/", "application/json", strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("%s: expected 400, got %d", body, resp.StatusCode)
+		}
+	}
+}
