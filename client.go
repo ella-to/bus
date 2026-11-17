@@ -187,10 +187,17 @@ func (c *Client) Get(ctx context.Context, opts ...GetOpt) iter.Seq2[*Event, erro
 	// from the response headers each time. The callback runs synchronously
 	// inside Receive, so no locking is needed.
 	var consumerId string
-	httpReceiver, err := sse.CreateHttpReceiver(addr.String(), sse.WithHttpReceiverRespHeader(func(header http.Header) {
-		consumerId = header.Get(HeaderConsumerId)
-	}))
+	httpReceiver, err := sse.CreateHttpReceiver(addr.String(),
+		sse.WithHttpReceiverClient(c.http),
+		sse.WithHttpReceiverContext(ctx),
+		sse.WithHttpReceiverRespHeader(func(header http.Header) {
+			consumerId = header.Get(HeaderConsumerId)
+		}),
+	)
 	if err != nil {
+		if ctx.Err() != nil {
+			err = ctx.Err()
+		}
 		return newIterError(err)
 	}
 
@@ -203,27 +210,23 @@ func (c *Client) Get(ctx context.Context, opts ...GetOpt) iter.Seq2[*Event, erro
 		})
 	}
 
-	ctx, cancel := context.WithCancel(ctx)
+	// The connection is opened before iteration starts (Put relies on the
+	// subscription existing before it publishes), so it must also be
+	// released if the caller never ranges over the result.
+	stopRelease := context.AfterFunc(ctx, func() { _ = httpReceiver.Close() })
 
 	return func(yield func(*Event, error) bool) {
-		stop := make(chan struct{})
-		go func() {
-			select {
-			case <-ctx.Done():
-				_ = httpReceiver.Close()
-			case <-stop:
-			}
-		}()
-
-		defer close(stop)
+		defer stopRelease()
 		defer func() { _ = httpReceiver.Close() }()
-		defer cancel()
+
+		var msg sse.Message
 
 		for {
-			msg, err := httpReceiver.Receive()
-			if err != nil {
-				if errors.Is(err, http.ErrServerClosed) && ctx.Err() != nil {
-					err = ctx.Err()
+			if err := httpReceiver.ReceiveInto(&msg); err != nil {
+				if ctx.Err() != nil {
+					// the caller is done; report why and stop
+					yield(nil, ctx.Err())
+					return
 				}
 				if !yield(nil, err) {
 					return

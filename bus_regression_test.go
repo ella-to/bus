@@ -665,3 +665,21 @@ func TestGroupCommitConcurrentPuts(t *testing.T) {
 		}
 	}
 }
+
+// Get honours an already cancelled context instead of connecting.
+func TestGetWithCancelledContext(t *testing.T) {
+	client := createBusServer(t, "TestGetWithCancelledContext")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	start := time.Now()
+	for _, err := range client.Get(ctx, bus.WithSubject("a.b")) {
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("Get took %v with a cancelled context", elapsed)
+	}
+}
