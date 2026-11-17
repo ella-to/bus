@@ -634,3 +634,20 @@ func TestEncryption_RecordCodecMatchesStream(t *testing.T) {
 		}
 	}
 }
+
+func BenchmarkEncryption_RecordRoundTrip_1KB(b *testing.B) {
+	enc := NewEncryption("secret", 4096)
+	plain := bytes.Repeat([]byte("p"), 1024)
+	var cipher, out []byte
+	b.ReportAllocs()
+	b.SetBytes(int64(len(plain)))
+	for b.Loop() {
+		var err error
+		if cipher, err = enc.EncodeRecord(cipher[:0], plain); err != nil {
+			b.Fatal(err)
+		}
+		if out, err = enc.DecodeRecord(out[:0], cipher); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
