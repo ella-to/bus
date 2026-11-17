@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unsafe"
 
 	"ella.to/immuta"
 	"ella.to/sse"
@@ -751,9 +752,22 @@ func (h *Handler) Get(w http.ResponseWriter, r *http.Request) {
 	var scanned int64
 	matcher := compileSubject(subject)
 
+	// Events are written without flushing while the stream has more records
+	// ready, and flushed once per burst (or every sseFlushThreshold bytes),
+	// so replaying a backlog costs one syscall per burst, not per event.
+	pending := 0
+
 	for {
+		if pending > 0 && (pending >= sseFlushThreshold || !stream.Ready()) {
+			if err := pusher.Flush(); err != nil {
+				logger.WarnContext(ctx, "failed to flush sse messages to consumer", "error", err, "consumer_id", id)
+				return
+			}
+			pending = 0
+		}
+
 		// record is only valid until the next call
-		record, _, err := stream.NextBytes(ctx)
+		record, off, err := stream.NextBytes(ctx)
 		if errors.Is(err, context.Canceled) || errors.Is(err, immuta.ErrStorageClosed) {
 			// the client has closed the connection or the server is shutting down
 			return
@@ -762,15 +776,17 @@ func (h *Handler) Get(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		eventId, eventSubject, err := extractIdSubject(record)
+		// views into record, valid for this iteration only
+		eventId, eventSubject, err := scanIdSubject(record)
 		if err != nil {
 			_ = pusher.Push(newSseError(err))
+			pending = 0
 			continue
 		}
 
 		if start != "" {
 			scanned++
-			if eventId == start {
+			if string(eventId) == start {
 				// found the requested event; deliver everything after it
 				start = ""
 			} else if scanned >= count {
@@ -782,25 +798,31 @@ func (h *Handler) Get(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 
-		if !matcher.match(eventSubject) {
+		if !matcher.match(unsafeString(eventSubject)) {
+			continue
+		}
+
+		if ack != AckManual {
+			if err := pusher.WriteBytes(eventId, msgType, record); err != nil {
+				if errors.Is(err, sse.ErrInvalidField) {
+					// stored before ids were validated; it cannot be framed
+					_ = pusher.Push(newSseError(fmt.Errorf("skipping event at offset %d: invalid id %q", off, eventId)))
+					pending = 0
+					continue
+				}
+				logger.WarnContext(ctx, "failed to push sse message to consumer", "error", err, "event_id", string(eventId), "consumer_id", id)
+				return
+			}
+			pending += len(record)
 			continue
 		}
 
 		msg := &sse.Message{
-			Id:    eventId,
+			Id:    string(eventId),
 			Event: msgType,
 			Data:  string(record),
 		}
-
-		if ack != AckManual {
-			if err := pusher.Push(msg); err != nil {
-				logger.WarnContext(ctx, "failed to push sse message to consumer", "error", err, "event_id", eventId, "consumer_id", id)
-				return
-			}
-			continue
-		}
-
-		if !deliverManualAck(ctx, pusher, msg, slot, id, eventId, eventSubject, redelivery, redeliveryCount, &ackTimer) {
+		if !deliverManualAck(ctx, pusher, msg, slot, id, msg.Id, string(eventSubject), redelivery, redeliveryCount, &ackTimer) {
 			return
 		}
 	}
@@ -1170,11 +1192,45 @@ func handleOptions(w http.ResponseWriter, r *http.Request) {
 // utilities
 //
 
-// extractIdSubject scans a serialized event and returns its id and subject
+// sseFlushThreshold bounds how many bytes a consumer buffers before flushing
+// while more events are ready.
+const sseFlushThreshold = 32 << 10
+
+// unsafeString views b as a string for a call that does not retain it.
+func unsafeString(b []byte) string {
+	return unsafe.String(unsafe.SliceData(b), len(b))
+}
+
+// extractIdSubject is scanIdSubject returning copies.
+func extractIdSubject(b []byte) (id string, subject string, err error) {
+	idb, subjectb, err := scanIdSubject(b)
+	if err != nil {
+		return "", "", err
+	}
+	return string(idb), string(subjectb), nil
+}
+
+// stringValue returns the contents of the JSON string at the start of b and
+// its encoded length: a view into b when it has no escape sequences, a
+// decoded copy otherwise.
+func stringValue(b []byte) ([]byte, int, error) {
+	n, err := skipString(b)
+	if err != nil {
+		return nil, 0, err
+	}
+	raw := b[1 : n-1]
+	if bytes.IndexByte(raw, '\\') < 0 {
+		return raw, n, nil
+	}
+	val, _, err := parseString(b[:n])
+	return []byte(val), n, err
+}
+
+// scanIdSubject scans a serialized event and returns its id and subject
 // without parsing the rest of the record. This is the per-consumer hot path:
 // the raw record bytes are forwarded to the consumer as-is, so only these
 // two fields are ever needed server side.
-func extractIdSubject(b []byte) (id string, subject string, err error) {
+func scanIdSubject(b []byte) (id []byte, subject []byte, err error) {
 	pos := 0
 
 	skipWs := func() {
@@ -1185,7 +1241,7 @@ func extractIdSubject(b []byte) (id string, subject string, err error) {
 
 	skipWs()
 	if pos >= len(b) || b[pos] != '{' {
-		return "", "", errors.New("expected opening brace")
+		return nil, nil, errors.New("expected opening brace")
 	}
 	pos++
 
@@ -1200,7 +1256,7 @@ func extractIdSubject(b []byte) (id string, subject string, err error) {
 			break
 		}
 		if b[pos] != '"' {
-			return "", "", errors.New("expected quote before field name")
+			return nil, nil, errors.New("expected quote before field name")
 		}
 		fieldStart := pos + 1
 		pos++
@@ -1214,7 +1270,7 @@ func extractIdSubject(b []byte) (id string, subject string, err error) {
 		pos++
 		skipWs()
 		if pos >= len(b) || b[pos] != ':' {
-			return "", "", errors.New("expected colon after field name")
+			return nil, nil, errors.New("expected colon after field name")
 		}
 		pos++
 		skipWs()
@@ -1225,18 +1281,18 @@ func extractIdSubject(b []byte) (id string, subject string, err error) {
 		field := b[fieldStart:fieldEnd]
 		switch {
 		case bytes.Equal(field, []byte("id")):
-			val, n, perr := parseString(b[pos:])
+			val, n, perr := stringValue(b[pos:])
 			if perr != nil {
-				return "", "", perr
+				return nil, nil, perr
 			}
 			id = val
 			pos += n
 			haveId = true
 
 		case bytes.Equal(field, []byte("subject")):
-			val, n, perr := parseString(b[pos:])
+			val, n, perr := stringValue(b[pos:])
 			if perr != nil {
-				return "", "", perr
+				return nil, nil, perr
 			}
 			subject = val
 			pos += n
@@ -1245,7 +1301,7 @@ func extractIdSubject(b []byte) (id string, subject string, err error) {
 		default:
 			n, perr := skipJSONValue(b[pos:])
 			if perr != nil {
-				return "", "", perr
+				return nil, nil, perr
 			}
 			pos += n
 		}
@@ -1263,7 +1319,7 @@ func extractIdSubject(b []byte) (id string, subject string, err error) {
 	if haveId && haveSubject {
 		return id, subject, nil
 	}
-	return "", "", errors.New("event record missing id or subject")
+	return nil, nil, errors.New("event record missing id or subject")
 }
 
 // skipString returns the length of the JSON string at the start of b,
