@@ -382,15 +382,7 @@ func tryParseEvent(b []byte, out *Event) (int, error) {
 
 		if b[pos] == '}' {
 			pos++
-			// commit parsed fields
-			out.Id = te.Id
-			out.TraceId = te.TraceId
-			out.Key = te.Key
-			out.Subject = te.Subject
-			out.ResponseSubject = te.ResponseSubject
-			out.Payload = te.Payload
-			out.CreatedAt = te.CreatedAt
-			out.Index = te.Index
+			out.setFields(&te)
 			return pos, nil
 		}
 
@@ -407,7 +399,7 @@ func tryParseEvent(b []byte, out *Event) (int, error) {
 		if pos >= len(b) {
 			return 0, io.ErrUnexpectedEOF
 		}
-		fieldName := string(b[fieldStart:pos])
+		fieldName := b[fieldStart:pos]
 		pos++ // skip closing quote
 
 		// Skip whitespace and colon
@@ -430,7 +422,8 @@ func tryParseEvent(b []byte, out *Event) (int, error) {
 			return 0, io.ErrUnexpectedEOF
 		}
 
-		switch fieldName {
+		// converting in the switch operand does not allocate
+		switch string(fieldName) {
 		case "id":
 			val, newPos, err := parseString(b[pos:])
 			if err != nil {
@@ -497,40 +490,12 @@ func tryParseEvent(b []byte, out *Event) (int, error) {
 				}
 			}
 
-			// Find end of JSON value
-			depth := 0
+			n, err := skipJSONValue(b[pos:])
+			if err != nil {
+				return 0, err
+			}
 			dataStart := pos
-			inString := false
-			for pos < len(b) {
-				if !inString {
-					if b[pos] == '{' || b[pos] == '[' {
-						depth++
-					} else if b[pos] == '}' || b[pos] == ']' {
-						depth--
-						if depth < 0 {
-							break
-						}
-					} else if b[pos] == '"' {
-						inString = true
-					} else if b[pos] == ',' && depth == 0 {
-						break
-					}
-				} else {
-					switch b[pos] {
-					case '\\':
-						pos++
-					case '"':
-						inString = false
-					}
-				}
-				pos++
-			}
-			if pos > len(b) {
-				return 0, io.ErrUnexpectedEOF
-			}
-			if pos == len(b) && (depth != 0 || inString) {
-				return 0, io.ErrUnexpectedEOF
-			}
+			pos += n
 			te.Payload = json.RawMessage(b[dataStart:pos])
 
 		case "index":
@@ -545,75 +510,12 @@ func tryParseEvent(b []byte, out *Event) (int, error) {
 			te.Index = index
 			pos += newPos
 		default:
-			// Unknown fields: attempt to skip a JSON value (string, number, object, array, literal)
-			// For simplicity, reuse the payload logic to skip the value
-			// but do not store it.
-			if b[pos] == '"' {
-				_, newPos, err := parseString(b[pos:])
-				if err != nil {
-					return 0, err
-				}
-				pos += newPos
-			} else if (b[pos] >= '0' && b[pos] <= '9') || b[pos] == '-' {
-				_, newPos, err := parseNumber(b[pos:])
-				if err != nil {
-					return 0, err
-				}
-				pos += newPos
-			} else if b[pos] == '{' || b[pos] == '[' {
-				// use same scanning as payload
-				depth := 0
-				inString := false
-				for pos < len(b) {
-					if !inString {
-						if b[pos] == '{' || b[pos] == '[' {
-							depth++
-						} else if b[pos] == '}' || b[pos] == ']' {
-							depth--
-							if depth < 0 {
-								break
-							}
-						} else if b[pos] == '"' {
-							inString = true
-						} else if b[pos] == ',' && depth == 0 {
-							break
-						}
-					} else {
-						switch b[pos] {
-						case '\\':
-							pos++
-						case '"':
-							inString = false
-						}
-					}
-					pos++
-				}
-				if pos == len(b) && inString {
-					return 0, io.ErrUnexpectedEOF
-				}
-			} else if b[pos] == 'n' {
-				// null
-				if pos+3 >= len(b) {
-					return 0, io.ErrUnexpectedEOF
-				}
-				if string(b[pos:pos+4]) == "null" {
-					pos += 4
-				} else {
-					return 0, errors.New("invalid token")
-				}
-			} else if b[pos] == 't' || b[pos] == 'f' {
-				// true/false
-				end := pos
-				for end < len(b) && ((b[end] >= 'a' && b[end] <= 'z') || (b[end] >= 'A' && b[end] <= 'Z')) {
-					end++
-				}
-				if end == len(b) {
-					return 0, io.ErrUnexpectedEOF
-				}
-				pos = end
-			} else {
-				return 0, errors.New("unexpected token")
+			// unknown fields are skipped
+			n, err := skipJSONValue(b[pos:])
+			if err != nil {
+				return 0, err
 			}
+			pos += n
 		}
 
 		// Skip whitespace
@@ -631,15 +533,7 @@ func tryParseEvent(b []byte, out *Event) (int, error) {
 			continue
 		} else if b[pos] == '}' {
 			pos++
-			// commit parsed fields
-			out.Id = te.Id
-			out.TraceId = te.TraceId
-			out.Key = te.Key
-			out.Subject = te.Subject
-			out.ResponseSubject = te.ResponseSubject
-			out.Payload = te.Payload
-			out.CreatedAt = te.CreatedAt
-			out.Index = te.Index
+			out.setFields(&te)
 			return pos, nil
 		} else {
 			return 0, errors.New("expected comma or closing brace")
@@ -647,6 +541,18 @@ func tryParseEvent(b []byte, out *Event) (int, error) {
 	}
 
 	return 0, io.ErrUnexpectedEOF
+}
+
+// setFields copies the wire fields of src, leaving internal state alone.
+func (e *Event) setFields(src *Event) {
+	e.Id = src.Id
+	e.TraceId = src.TraceId
+	e.Key = src.Key
+	e.Subject = src.Subject
+	e.ResponseSubject = src.ResponseSubject
+	e.Payload = src.Payload
+	e.CreatedAt = src.CreatedAt
+	e.Index = src.Index
 }
 
 func (e *Event) validate() error {

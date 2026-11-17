@@ -1265,6 +1265,23 @@ func extractIdSubject(b []byte) (id string, subject string, err error) {
 	return "", "", errors.New("event record missing id or subject")
 }
 
+// skipString returns the length of the JSON string at the start of b,
+// including its quotes, without decoding it.
+func skipString(b []byte) (int, error) {
+	if len(b) == 0 || b[0] != '"' {
+		return 0, errors.New("expected string")
+	}
+	for i := 1; i < len(b); i++ {
+		switch b[i] {
+		case '\\':
+			i++
+		case '"':
+			return i + 1, nil
+		}
+	}
+	return 0, io.ErrUnexpectedEOF
+}
+
 // skipJSONValue returns the number of bytes occupied by the next JSON value.
 func skipJSONValue(b []byte) (int, error) {
 	if len(b) == 0 {
@@ -1273,8 +1290,7 @@ func skipJSONValue(b []byte) (int, error) {
 
 	switch b[0] {
 	case '"':
-		_, n, err := parseString(b)
-		return n, err
+		return skipString(b)
 
 	case '{', '[':
 		depth := 0

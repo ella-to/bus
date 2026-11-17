@@ -4,6 +4,7 @@ import (
 	"context"
 	"ella.to/immuta"
 	"encoding/json"
+	"io"
 	"testing"
 	"time"
 )
@@ -185,5 +186,27 @@ func TestParseEventArray(t *testing.T) {
 		if _, err := parseEventArray([]byte(bad)); err == nil {
 			t.Fatalf("%s: expected an error", bad)
 		}
+	}
+}
+
+func TestTryParseEventPayloadBoundaries(t *testing.T) {
+	for _, tc := range []struct{ in, payload string }{
+		{`{"subject":"a.b","payload": {"s":"}{,\"x","n":[1,{"y":2}]} , "id":"e_1"}`, `{"s":"}{,\"x","n":[1,{"y":2}]}`},
+		{`{"subject":"a.b","payload":"a,b}\"c"}`, `"a,b}\"c"`},
+		{`{"subject":"a.b","payload":42 ,"id":"e_1"}`, `42`},
+		{`{"subject":"a.b","payload":null}`, ``},
+		{`{"subject":"a.b","extra":{"z":"}"},"payload":[true]}`, `[true]`},
+	} {
+		var e Event
+		if _, err := tryParseEvent([]byte(tc.in), &e); err != nil {
+			t.Fatalf("%s: %v", tc.in, err)
+		}
+		if string(e.Payload) != tc.payload {
+			t.Fatalf("%s: payload %q, want %q", tc.in, e.Payload, tc.payload)
+		}
+	}
+	var e Event
+	if _, err := tryParseEvent([]byte(`{"subject":"a.b","payload":{"x":1`), &e); err != io.ErrUnexpectedEOF {
+		t.Fatalf("truncated payload: expected io.ErrUnexpectedEOF, got %v", err)
 	}
 }
