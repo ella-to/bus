@@ -91,7 +91,7 @@ func (c *Client) Put(ctx context.Context, opts ...PutOpt) *Response {
 		)
 	}
 
-	body := opt.event.appendJSON(nil)
+	body := opt.event.appendJSON(make([]byte, 0, 256+len(opt.event.Payload)))
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.host+"/", bytes.NewReader(body))
 	if err != nil {
@@ -270,17 +270,9 @@ func (c *Client) Get(ctx context.Context, opts ...GetOpt) iter.Seq2[*Event, erro
 
 // PUT /ack?consumer_id=...&event_id=...
 func (c *Client) Ack(ctx context.Context, consumerId string, eventId string) error {
-	addr, err := url.Parse(c.host)
-	if err != nil {
-		return err
-	}
+	ackURL := c.host + "?consumer_id=" + url.QueryEscape(consumerId) + "&event_id=" + url.QueryEscape(eventId)
 
-	qs := url.Values{}
-	qs.Set("consumer_id", consumerId)
-	qs.Set("event_id", eventId)
-	addr.RawQuery = qs.Encode()
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodPut, addr.String(), nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, ackURL, nil)
 	if err != nil {
 		return err
 	}
@@ -305,6 +297,9 @@ func NewClient(host string) *Client {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.MaxIdleConns = 0
 	transport.MaxIdleConnsPerHost = 256
+	// event streams carry whole payloads per line; a larger read buffer
+	// means fewer read syscalls per event
+	transport.ReadBufferSize = 64 << 10
 
 	return &Client{
 		http: &http.Client{Transport: transport},
