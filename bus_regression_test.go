@@ -491,3 +491,22 @@ func TestUnknownNamespaceIsNotFound(t *testing.T) {
 		}
 	}
 }
+
+// start=<id> on an empty namespace errors right away instead of waiting
+// for the first event to be published.
+func TestStartFromEventIdOnEmptyLog(t *testing.T) {
+	client := createBusServer(t, "TestStartFromEventIdOnEmptyLog")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	for _, err := range client.Get(ctx, bus.WithSubject("a.b"), bus.WithStartFrom("e_missing")) {
+		if err == nil {
+			t.Fatal("expected an error")
+		}
+		if !strings.Contains(err.Error(), "not found") {
+			t.Fatalf("expected a not found error, got %v", err)
+		}
+		return
+	}
+}

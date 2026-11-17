@@ -359,31 +359,6 @@ func extractNamespace(subject string) string {
 	return ""
 }
 
-// namespaceCount returns the number of committed events in the namespace.
-// It is used to snapshot the log position for start=newest and to bound the
-// scan for start=<event-id>. The namespace append lock is held while reading:
-// immuta updates its counters during Save without synchronization, and every
-// append goes through that same lock.
-func (h *Handler) namespaceCount(ctx context.Context, namespace string) (int64, error) {
-	mu, ok := h.appendLocks[namespace]
-	if !ok {
-		return -1, errUnknownNamespace
-	}
-	mu.Lock()
-	details, err := h.eventsLog.Details(ctx, namespace)
-	mu.Unlock()
-	if err != nil {
-		return -1, err
-	}
-
-	var size, count int64
-	if _, err := fmt.Sscanf(details, "size: %d, count: %d", &size, &count); err != nil {
-		return -1, fmt.Errorf("failed to parse namespace details %q: %w", details, err)
-	}
-
-	return count, nil
-}
-
 // GET /?subject=a.b.*&start=oldest&ack=manual&redelivery=5s&redelivery_count=3
 func (h *Handler) Get(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
@@ -437,26 +412,25 @@ func (h *Handler) Get(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// snapshot the committed event count: it is the position for
-	// start=newest, and the upper bound of the start=<event-id> scan
-	count, err := h.namespaceCount(ctx, namespace)
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
-		return
-	}
-
-	var startPos int64
+	var startPos, count int64
 	switch start {
 	case StartOldest:
 		startPos = 0
 		start = ""
 	case StartNewest:
-		// start right after every event committed so far
-		startPos = count
+		// start right after every event committed so far (O(1) in immuta)
+		startPos = -1
 		start = ""
 	default:
 		// start holds an event id: scan from the beginning until we find
-		// it, then deliver everything after it
+		// it, then deliver everything after it. The committed count bounds
+		// the scan.
+		var err error
+		count, err = h.eventsLog.Count(namespace)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
 		startPos = 0
 	}
 
@@ -471,6 +445,12 @@ func (h *Handler) Get(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer pusher.Close()
+
+	if start != "" && count == 0 {
+		// nothing to scan: report it now instead of on the first new event
+		_ = pusher.Push(newSseError(fmt.Errorf("start event id %s not found in namespace %s", start, namespace)))
+		return
+	}
 
 	// reusable timer for manual-ack redelivery waits
 	var ackTimer *time.Timer
