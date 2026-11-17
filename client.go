@@ -308,9 +308,6 @@ func NewClient(host string) *Client {
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.MaxIdleConns = 0
 	transport.MaxIdleConnsPerHost = 256
-	// event streams carry whole payloads per line; a larger read buffer
-	// means fewer read syscalls per event
-	transport.ReadBufferSize = 64 << 10
 
 	return &Client{
 		http: &http.Client{Transport: transport},
