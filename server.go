@@ -59,6 +59,14 @@ func (f DuplicateCheckerFunc) CheckDuplicate(key string, subject string) bool {
 	return f(key, subject)
 }
 
+// DuplicateForgetter is optionally implemented by a DuplicateChecker. When a
+// request fails after its keys were checked (for example a later event of
+// the batch is a duplicate, or the append fails), the handler calls Forget
+// for every key it recorded, so a retry of the request is not rejected.
+type DuplicateForgetter interface {
+	Forget(key string, subject string)
+}
+
 // inboxMsg is a fully serialized event ready to be pushed over SSE.
 type inboxMsg struct {
 	id   string
@@ -235,10 +243,6 @@ func (h *Handler) prepareEvent(e *Event) (string, int, error) {
 		return "", http.StatusBadRequest, err
 	}
 
-	if h.dupChecker != nil && h.dupChecker.CheckDuplicate(e.Key, e.Subject) {
-		return "", http.StatusConflict, errors.New("key was processed before")
-	}
-
 	if e.Id == "" {
 		e.Id = newEventId()
 	}
@@ -256,6 +260,37 @@ func (h *Handler) prepareEvent(e *Event) (string, int, error) {
 	}
 
 	return namespace, 0, nil
+}
+
+var errDuplicateKey = errors.New("key was processed before")
+
+// claimKeys records the keys of events with the duplicate checker. It runs
+// only after every event of the request is valid. If one key was processed
+// before, the keys claimed by this call are released again.
+func (h *Handler) claimKeys(events []Event) error {
+	if h.dupChecker == nil {
+		return nil
+	}
+	for i := range events {
+		if events[i].Key != "" && h.dupChecker.CheckDuplicate(events[i].Key, events[i].Subject) {
+			h.releaseKeys(events[:i])
+			return errDuplicateKey
+		}
+	}
+	return nil
+}
+
+// releaseKeys undoes claimKeys for events that were not stored.
+func (h *Handler) releaseKeys(events []Event) {
+	forgetter, ok := h.dupChecker.(DuplicateForgetter)
+	if !ok {
+		return
+	}
+	for i := range events {
+		if events[i].Key != "" {
+			forgetter.Forget(events[i].Key, events[i].Subject)
+		}
+	}
 }
 
 // putBatch handles batch event submissions (JSON array of events).
@@ -302,7 +337,13 @@ func (h *Handler) putBatch(w http.ResponseWriter, r *http.Request, body []byte) 
 		}
 	}
 
+	if err := h.claimKeys(events); err != nil {
+		http.Error(w, err.Error(), http.StatusConflict)
+		return
+	}
+
 	if _, err := h.appendEvents(ctx, groupNamespace, events); err != nil {
+		h.releaseKeys(events)
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
@@ -329,6 +370,12 @@ func (h *Handler) putSingle(w http.ResponseWriter, r *http.Request, body []byte)
 		return
 	}
 
+	single := []Event{event}
+	if err := h.claimKeys(single); err != nil {
+		http.Error(w, err.Error(), http.StatusConflict)
+		return
+	}
+
 	eventIndex := int64(-1)
 
 	if namespace == busNamespace {
@@ -338,8 +385,9 @@ func (h *Handler) putSingle(w http.ResponseWriter, r *http.Request, body []byte)
 		h.inbox.publish(event.Subject, inboxMsg{id: event.Id, data: string(*buf)})
 		h.putBuf(buf)
 	} else {
-		eventIndex, err = h.appendEvents(ctx, namespace, []Event{event})
+		eventIndex, err = h.appendEvents(ctx, namespace, single)
 		if err != nil {
+			h.releaseKeys(single)
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
@@ -718,30 +766,46 @@ func CreateHandler(logsDirPath string, namespaces []string, secretKey string, bl
 	return NewHandler(eventStorage, dupChecker), nil
 }
 
+// DefaultDuplicateChecker remembers up to size keys per subject, for ttl
+// (0 means no expiry). It also implements DuplicateForgetter.
 func DefaultDuplicateChecker(size int, ttl time.Duration) DuplicateChecker {
-	var mtx sync.Mutex
-
-	cacheSubjects := make(map[string]*cache.LRU[string])
-
-	getCache := func(subject string) *cache.LRU[string] {
-		mtx.Lock()
-		defer mtx.Unlock()
-
-		lru, ok := cacheSubjects[subject]
-		if !ok {
-			lru = cache.NewLRU[string](size, ttl)
-			cacheSubjects[subject] = lru
-		}
-
-		return lru
+	return &defaultDuplicateChecker{
+		size:     size,
+		ttl:      ttl,
+		subjects: make(map[string]*cache.LRU[string]),
 	}
+}
 
-	return DuplicateCheckerFunc(func(key string, subject string) bool {
-		if key == "" {
-			return false
-		}
-		return !getCache(subject).Add(key)
-	})
+type defaultDuplicateChecker struct {
+	mtx      sync.Mutex
+	size     int
+	ttl      time.Duration
+	subjects map[string]*cache.LRU[string]
+}
+
+func (d *defaultDuplicateChecker) cache(subject string, create bool) *cache.LRU[string] {
+	d.mtx.Lock()
+	defer d.mtx.Unlock()
+
+	lru, ok := d.subjects[subject]
+	if !ok && create {
+		lru = cache.NewLRU[string](d.size, d.ttl)
+		d.subjects[subject] = lru
+	}
+	return lru
+}
+
+func (d *defaultDuplicateChecker) CheckDuplicate(key string, subject string) bool {
+	if key == "" {
+		return false
+	}
+	return !d.cache(subject, true).Add(key)
+}
+
+func (d *defaultDuplicateChecker) Forget(key string, subject string) {
+	if lru := d.cache(subject, false); lru != nil {
+		lru.Remove(key)
+	}
 }
 
 func NewHandler(eventLogs *immuta.Storage, dupChecker DuplicateChecker) *Handler {

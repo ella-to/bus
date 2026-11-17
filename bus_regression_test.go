@@ -510,3 +510,47 @@ func TestStartFromEventIdOnEmptyLog(t *testing.T) {
 		return
 	}
 }
+
+// Regression: the dedup key was recorded before the request was known to be
+// valid, so retrying the valid part of a rejected batch returned 409 and the
+// event was lost.
+func TestRejectedBatchDoesNotBurnKeys(t *testing.T) {
+	handler, err := bus.CreateHandler(t.TempDir(), []string{"a"}, "", 0, bus.DefaultDuplicateChecker(100, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer handler.Close()
+	server := httptest.NewServer(handler)
+	defer server.Close()
+
+	post := func(body string) int {
+		t.Helper()
+		resp, err := http.Post(server.URL+"/", "application/json", strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+
+	// rejected: second item has an unknown namespace
+	if code := post(`[{"subject":"a.x","key":"k1","payload":1},{"subject":"zzz.x","key":"k2","payload":2}]`); code == http.StatusAccepted {
+		t.Fatalf("expected the batch to be rejected, got %d", code)
+	}
+	// rejected: second item is a duplicate of the first
+	if code := post(`[{"subject":"a.x","key":"k3","payload":1},{"subject":"a.x","key":"k3","payload":2}]`); code != http.StatusConflict {
+		t.Fatalf("expected 409 for a duplicate inside the batch, got %d", code)
+	}
+
+	for _, body := range []string{
+		`[{"subject":"a.x","key":"k1","payload":1}]`,
+		`[{"subject":"a.x","key":"k3","payload":1}]`,
+	} {
+		if code := post(body); code != http.StatusAccepted {
+			t.Fatalf("retry %s: expected 202, got %d", body, code)
+		}
+	}
+	if code := post(`{"subject":"a.x","key":"k1","payload":1}`); code != http.StatusConflict {
+		t.Fatalf("expected 409 for a real duplicate, got %d", code)
+	}
+}

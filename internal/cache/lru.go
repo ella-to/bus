@@ -60,3 +60,17 @@ func (l *LRU[K]) Add(key K) bool {
 
 	return true
 }
+
+// Remove deletes key from the cache. It reports whether the key was present.
+func (l *LRU[K]) Remove(key K) bool {
+	l.mtx.Lock()
+	defer l.mtx.Unlock()
+
+	elem, ok := l.cache[key]
+	if !ok {
+		return false
+	}
+	l.list.Remove(elem)
+	delete(l.cache, key)
+	return true
+}
