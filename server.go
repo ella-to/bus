@@ -132,8 +132,9 @@ type Handler struct {
 	waitingAckMap map[string]chan struct{}
 
 	// appendLocks serializes appends per namespace: immuta's Append/Save
-	// pair is single-writer. Different namespaces append in parallel.
-	appendLocks sync.Map // namespace -> *sync.Mutex
+	// pair is single-writer. Different namespaces append in parallel. The
+	// map is built once from the configured namespaces and never written.
+	appendLocks map[string]*sync.Mutex
 
 	// bufPool recycles scratch buffers used to read records and serialize
 	// events, so the hot paths do not allocate per event.
@@ -164,12 +165,13 @@ func (h *Handler) putBuf(b *[]byte) {
 	h.bufPool.Put(b)
 }
 
-func (h *Handler) namespaceLock(namespace string) *sync.Mutex {
-	if mu, ok := h.appendLocks.Load(namespace); ok {
-		return mu.(*sync.Mutex)
-	}
-	mu, _ := h.appendLocks.LoadOrStore(namespace, &sync.Mutex{})
-	return mu.(*sync.Mutex)
+// errUnknownNamespace is reported with 404 for namespaces that are not
+// configured on the server.
+var errUnknownNamespace = errors.New("namespace not found")
+
+func (h *Handler) hasNamespace(namespace string) bool {
+	_, ok := h.appendLocks[namespace]
+	return ok
 }
 
 // appendEvents serializes and appends the given events to the namespace log
@@ -179,7 +181,10 @@ func (h *Handler) appendEvents(ctx context.Context, namespace string, events []E
 	buf := h.getBuf()
 	defer h.putBuf(buf)
 
-	mu := h.namespaceLock(namespace)
+	mu, ok := h.appendLocks[namespace]
+	if !ok {
+		return -1, errUnknownNamespace
+	}
 	mu.Lock()
 	defer mu.Unlock()
 	defer h.eventsLog.Save(namespace, &err)
@@ -245,6 +250,9 @@ func (h *Handler) prepareEvent(e *Event) (string, int, error) {
 	namespace := extractNamespace(e.Subject)
 	if namespace == "" {
 		return "", http.StatusBadRequest, errors.New("invalid subject: missing namespace")
+	}
+	if namespace != busNamespace && !h.hasNamespace(namespace) {
+		return "", http.StatusNotFound, fmt.Errorf("%w: %s", errUnknownNamespace, namespace)
 	}
 
 	return namespace, 0, nil
@@ -357,7 +365,10 @@ func extractNamespace(subject string) string {
 // immuta updates its counters during Save without synchronization, and every
 // append goes through that same lock.
 func (h *Handler) namespaceCount(ctx context.Context, namespace string) (int64, error) {
-	mu := h.namespaceLock(namespace)
+	mu, ok := h.appendLocks[namespace]
+	if !ok {
+		return -1, errUnknownNamespace
+	}
 	mu.Lock()
 	details, err := h.eventsLog.Details(ctx, namespace)
 	mu.Unlock()
@@ -418,6 +429,11 @@ func (h *Handler) Get(w http.ResponseWriter, r *http.Request) {
 
 	if namespace == busNamespace {
 		h.getInbox(w, r, id, subject)
+		return
+	}
+
+	if !h.hasNamespace(namespace) {
+		http.Error(w, fmt.Sprintf("%s: %s", errUnknownNamespace, namespace), http.StatusNotFound)
 		return
 	}
 
@@ -749,7 +765,13 @@ func DefaultDuplicateChecker(size int, ttl time.Duration) DuplicateChecker {
 }
 
 func NewHandler(eventLogs *immuta.Storage, dupChecker DuplicateChecker) *Handler {
+	appendLocks := make(map[string]*sync.Mutex)
+	for _, namespace := range eventLogs.Namespaces() {
+		appendLocks[namespace] = &sync.Mutex{}
+	}
+
 	h := &Handler{
+		appendLocks:   appendLocks,
 		mux:           http.NewServeMux(),
 		eventsLog:     eventLogs,
 		waitingAckMap: make(map[string]chan struct{}),

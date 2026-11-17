@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -460,5 +462,32 @@ func TestEventWriteRecoversAfterParseError(t *testing.T) {
 	}
 	if event.Id != "e_2" {
 		t.Fatalf("expected id e_2, got %q", event.Id)
+	}
+}
+
+// An unknown namespace is a client error, not a server error.
+func TestUnknownNamespaceIsNotFound(t *testing.T) {
+	handler, err := bus.CreateHandler(t.TempDir(), []string{"a"}, "", 0, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer handler.Close()
+	server := httptest.NewServer(handler)
+	defer server.Close()
+
+	for _, req := range []struct{ method, url, body string }{
+		{http.MethodPost, "/", `{"subject":"nope.x","payload":1}`},
+		{http.MethodPost, "/", `[{"subject":"nope.x","payload":1}]`},
+		{http.MethodGet, "/?subject=nope.x", ""},
+	} {
+		r, _ := http.NewRequest(req.method, server.URL+req.url, strings.NewReader(req.body))
+		resp, err := http.DefaultClient.Do(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusNotFound {
+			t.Fatalf("%s %s %s: expected 404, got %d", req.method, req.url, req.body, resp.StatusCode)
+		}
 	}
 }
