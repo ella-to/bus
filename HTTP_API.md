@@ -99,7 +99,10 @@ X-BUS-EVENT-INDEX: 42
 
 | Status Code | Description |
 |-------------|-------------|
-| `400 Bad Request` | Invalid request body or missing required fields |
+| `400 Bad Request` | Invalid request body or missing required fields, a subject that consumers could not subscribe to (for example `a..b`), or an id containing control characters |
+| `404 Not Found` | The subject's namespace is not configured on the server |
+| `409 Conflict` | The event `key` was already processed for this subject. Keys of a rejected request are not recorded, so the request can be retried |
+| `413 Request Entity Too Large` | The body exceeds the server limit (`--max-body-size`, 8 MB by default) |
 | `500 Internal Server Error` | Failed to append event to log |
 
 ---
@@ -244,6 +247,7 @@ sse.addEventListener('error', (event) => {
 | Status Code | Description |
 |-------------|-------------|
 | `400 Bad Request` | Missing or invalid `subject` parameter |
+| `404 Not Found` | The subject's namespace is not configured on the server |
 | `500 Internal Server Error` | Failed to initialize event stream |
 
 ---
