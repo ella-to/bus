@@ -415,3 +415,50 @@ func TestConcurrentManualAckStress(t *testing.T) {
 		t.Fatalf("expected %d events, got %d", total, count)
 	}
 }
+
+// Regression: events yielded by Get shared one buffer, so a retained event's
+// Payload was overwritten when the next event arrived.
+func TestRetainedEventsKeepTheirPayload(t *testing.T) {
+	client := createBusServer(t, "TestRetainedEventsKeepTheirPayload")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	payloads := []string{`{"n":"first-first-first"}`, `{"n":"second"}`, `{"n":"3"}`}
+	for _, p := range payloads {
+		if err := client.Put(ctx, bus.WithSubject("a.b"), bus.WithData(p)).Error(); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var kept []*bus.Event
+	for event, err := range client.Get(ctx, bus.WithSubject("a.b"), bus.WithStartFrom(bus.StartOldest)) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		kept = append(kept, event)
+		if len(kept) == len(payloads) {
+			break
+		}
+	}
+	for i, event := range kept {
+		if string(event.Payload) != payloads[i] {
+			t.Fatalf("event %d: payload changed to %s", i, event.Payload)
+		}
+	}
+}
+
+// Regression: after a hard parse error Event.Write kept the bad bytes, so
+// every later write failed too.
+func TestEventWriteRecoversAfterParseError(t *testing.T) {
+	var event bus.Event
+	if _, err := event.Write([]byte(`{"id":"e_1","subject":"a.b","created_at":"BAD"}`)); err == nil {
+		t.Fatal("expected a parse error")
+	}
+	if _, err := event.Write([]byte(`{"id":"e_2","subject":"a.b","created_at":"2026-01-01T00:00:00Z"}`)); err != nil {
+		t.Fatalf("valid event after a bad one failed: %v", err)
+	}
+	if event.Id != "e_2" {
+		t.Fatalf("expected id e_2, got %q", event.Id)
+	}
+}

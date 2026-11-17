@@ -211,11 +211,6 @@ func (c *Client) Get(ctx context.Context, opts ...GetOpt) iter.Seq2[*Event, erro
 		defer func() { _ = httpReceiver.Close() }()
 		defer cancel()
 
-		event := Event{
-			acker:  c,
-			putter: c,
-		}
-
 		for {
 			msg, err := httpReceiver.Receive()
 			if err != nil {
@@ -234,9 +229,15 @@ func (c *Client) Get(ctx context.Context, opts ...GetOpt) iter.Seq2[*Event, erro
 					continue
 				}
 
-				_, err = event.Write([]byte(msg.Data))
-				if err != nil {
-					if !yield(nil, fmt.Errorf("failed to write event '%s': %w", msg.Data, err)) {
+				// Every event owns its bytes: Payload aliases data, so events
+				// stay valid after the next one arrives, and a malformed event
+				// cannot affect the ones after it.
+				event := &Event{acker: c, putter: c}
+				if _, err := tryParseEvent([]byte(msg.Data), event); err != nil {
+					if errors.Is(err, io.ErrUnexpectedEOF) {
+						err = errors.New("incomplete event")
+					}
+					if !yield(nil, fmt.Errorf("failed to parse event '%s': %w", msg.Data, err)) {
 						return
 					}
 					continue
@@ -247,7 +248,7 @@ func (c *Client) Get(ctx context.Context, opts ...GetOpt) iter.Seq2[*Event, erro
 				// server-side consumer
 				event.consumerId = consumerId
 
-				if !yield(&event, nil) {
+				if !yield(event, nil) {
 					return
 				}
 

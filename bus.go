@@ -176,6 +176,7 @@ func (e *Event) Write(b []byte) (int, error) {
 	}
 	if err != nil {
 		// parsing error; don't keep the bad prefix
+		e.writeBuf = e.writeBuf[:0]
 		return 0, err
 	}
 
