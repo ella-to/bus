@@ -12,7 +12,6 @@
 <div align="center">
 
 [![Go Reference](https://pkg.go.dev/badge/ella.to/bus.svg)](https://pkg.go.dev/ella.to/bus)
-[![Go Report Card](https://goreportcard.com/badge/ella.to/bus)](https://goreportcard.com/report/ella.to/bus)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
 A lightweight, persistent message bus built for simplicity and performance. Perfect for microservices, real-time applications, and event-driven architectures.
@@ -52,17 +51,17 @@ A lightweight, persistent message bus built for simplicity and performance. Perf
 
 **Go SDK:**
 ```bash
-go get ella.to/bus@v0.6.4
+go get ella.to/bus@v0.6.5
 ```
 
 **CLI:**
 ```bash
-go install ella.to/bus/cmd/bus@v0.6.4
+go install ella.to/bus/cmd/bus@v0.6.5
 ```
 
 **Docker:**
 ```bash
-docker pull ellato/bus:v0.6.4
+docker pull ellato/bus:v0.6.5
 ```
 
 ### 2. Start the Server
@@ -73,7 +72,7 @@ Using Docker Compose (recommended):
 cat > docker-compose.yml << 'EOF'
 services:
   bus:
-    image: ellato/bus:v0.6.4
+    image: ellato/bus:v0.6.5
     environment:
       - BUS_ADDR=0.0.0.0:2021
       - BUS_PATH=/storage/events.log
@@ -474,7 +473,7 @@ them out of storage means request/reply latency does not grow with history.
 ```yaml
 services:
   bus:
-    image: ellato/bus:v0.6.4
+    image: ellato/bus:v0.6.5
     restart: unless-stopped
     environment:
       - BUS_ADDR=0.0.0.0:2021
