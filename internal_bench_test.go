@@ -169,3 +169,21 @@ func BenchmarkAppendEventsParallel(b *testing.B) {
 		}
 	})
 }
+
+func TestParseEventArray(t *testing.T) {
+	events, err := parseEventArray([]byte(` [ {"subject":"a.b","payload":{"x":[1,2]}} ,{"subject":"a.c","key":"k","payload":"s"}] `))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(events) != 2 || events[0].Subject != "a.b" || string(events[0].Payload) != `{"x":[1,2]}` || events[1].Key != "k" {
+		t.Fatalf("unexpected events: %+v", events)
+	}
+	if events, err := parseEventArray([]byte(`[]`)); err != nil || len(events) != 0 {
+		t.Fatalf("empty array: %v %v", events, err)
+	}
+	for _, bad := range []string{`[`, `[{"subject":"a.b"}`, `[{"subject":"a.b"} {"subject":"a.c"}]`, `[{"subject":"a.b","payload":nope}]`, `[] x`, `{}`} {
+		if _, err := parseEventArray([]byte(bad)); err == nil {
+			t.Fatalf("%s: expected an error", bad)
+		}
+	}
+}

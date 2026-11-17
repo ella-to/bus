@@ -470,8 +470,8 @@ func (h *Handler) releaseKeys(events []Event) {
 func (h *Handler) putBatch(w http.ResponseWriter, r *http.Request, body []byte) {
 	ctx := r.Context()
 
-	var events []Event
-	if err := json.Unmarshal(body, &events); err != nil {
+	events, err := parseEventArray(body)
+	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
@@ -521,6 +521,61 @@ func (h *Handler) putBatch(w http.ResponseWriter, r *http.Request, body []byte) 
 	}
 
 	w.WriteHeader(http.StatusAccepted)
+}
+
+// parseEventArray parses a JSON array of events. Payloads must be valid
+// JSON, as the batch endpoint has always required.
+func parseEventArray(b []byte) ([]Event, error) {
+	pos := skipWhitespace(b, 0)
+	if pos >= len(b) || b[pos] != '[' {
+		return nil, errors.New("expected an array of events")
+	}
+	pos = skipWhitespace(b, pos+1)
+
+	var events []Event
+	if pos < len(b) && b[pos] == ']' {
+		pos++
+	} else {
+		for {
+			var e Event
+			n, err := tryParseEvent(b[pos:], &e)
+			if err != nil {
+				if errors.Is(err, io.ErrUnexpectedEOF) {
+					err = errors.New("incomplete event")
+				}
+				return nil, fmt.Errorf("event %d: %w", len(events), err)
+			}
+			if len(e.Payload) > 0 && !json.Valid(e.Payload) {
+				return nil, fmt.Errorf("event %d: payload is not valid JSON", len(events))
+			}
+			events = append(events, e)
+
+			pos = skipWhitespace(b, pos+n)
+			if pos >= len(b) {
+				return nil, errors.New("incomplete array of events")
+			}
+			if b[pos] == ']' {
+				pos++
+				break
+			}
+			if b[pos] != ',' {
+				return nil, errors.New("expected comma or closing bracket")
+			}
+			pos = skipWhitespace(b, pos+1)
+		}
+	}
+
+	if skipWhitespace(b, pos) != len(b) {
+		return nil, errors.New("unexpected data after the array of events")
+	}
+	return events, nil
+}
+
+func skipWhitespace(b []byte, pos int) int {
+	for pos < len(b) && (b[pos] == ' ' || b[pos] == '\n' || b[pos] == '\t' || b[pos] == '\r') {
+		pos++
+	}
+	return pos
 }
 
 // putSingle handles single event submissions

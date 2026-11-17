@@ -3,7 +3,6 @@ package bus
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -48,10 +47,19 @@ func (c *Client) Put(ctx context.Context, opts ...PutOpt) *Response {
 			return &Response{err: errors.New("batch has no items")}
 		}
 
-		body, err := json.Marshal(opt.batch)
-		if err != nil {
-			return &Response{err: err}
+		size := 2
+		for i := range opt.batch {
+			size += 256 + len(opt.batch[i].Payload)
 		}
+		body := make([]byte, 0, size)
+		body = append(body, '[')
+		for i := range opt.batch {
+			if i > 0 {
+				body = append(body, ',')
+			}
+			body = opt.batch[i].appendJSON(body)
+		}
+		body = append(body, ']')
 
 		url := c.host + "/"
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
