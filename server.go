@@ -31,6 +31,10 @@ const (
 	HeaderEventIndex     = "X-BUS-EVENT-INDEX"
 	HeaderConsumerId     = "X-BUS-CONSUMER-ID"
 	headerLastEventId    = "Last-Event-ID"
+
+	// headerInboxLimit echoes the limit of an inbox subscription. Servers
+	// that do not support limits never send it.
+	headerInboxLimit = "X-BUS-INBOX-LIMIT"
 )
 
 const (
@@ -54,6 +58,11 @@ const (
 	// Inbox consumers are request/reply waiters, so this only needs to
 	// absorb short bursts of replies.
 	inboxBufferSize = 256
+
+	// inboxCoalesceSize is the largest final inbox event that is flushed
+	// with the end of the response; larger ones are flushed on their own,
+	// under the write timeout.
+	inboxCoalesceSize = 4 << 10
 )
 
 type DuplicateChecker interface {
@@ -88,24 +97,30 @@ type inboxMsg struct {
 // is nothing to replay and no reason to grow the events log with them.
 type inbox struct {
 	mu   sync.RWMutex
-	subs map[string]map[chan inboxMsg]struct{}
+	subs map[string]map[chan inboxMsg]bool // value: takes a limited number of messages
 }
 
 func newInbox() *inbox {
 	return &inbox{
-		subs: make(map[string]map[chan inboxMsg]struct{}),
+		subs: make(map[string]map[chan inboxMsg]bool),
 	}
 }
 
-func (ib *inbox) subscribe(subject string) chan inboxMsg {
-	ch := make(chan inboxMsg, inboxBufferSize)
+// subscribe registers a consumer that takes limit messages, or any number if
+// limit is 0.
+func (ib *inbox) subscribe(subject string, limit int) chan inboxMsg {
+	size := inboxBufferSize
+	if limit > 0 {
+		size = min(size, limit)
+	}
+	ch := make(chan inboxMsg, size)
 	ib.mu.Lock()
 	set, ok := ib.subs[subject]
 	if !ok {
-		set = make(map[chan inboxMsg]struct{})
+		set = make(map[chan inboxMsg]bool)
 		ib.subs[subject] = set
 	}
-	set[ch] = struct{}{}
+	set[ch] = limit > 0 && limit <= inboxBufferSize
 	ib.mu.Unlock()
 	return ch
 }
@@ -128,10 +143,14 @@ func (ib *inbox) publish(subject string, msg inboxMsg) {
 	ib.mu.RLock()
 	defer ib.mu.RUnlock()
 
-	for ch := range ib.subs[subject] {
+	for ch, limited := range ib.subs[subject] {
 		select {
 		case ch <- msg:
 		default:
+			if limited {
+				// it already has every message it asked for
+				continue
+			}
 			logger.Warn("inbox consumer too slow, dropping reply", "subject", subject, "event_id", msg.id)
 		}
 	}
@@ -476,7 +495,18 @@ func (h *Handler) releaseKeys(events []Event) {
 func (h *Handler) putBatch(w http.ResponseWriter, r *http.Request, body []byte) {
 	ctx := r.Context()
 
-	events, err := parseEventArray(body)
+	scratch, _ := eventsPool.Get().(*[]Event)
+	if scratch == nil {
+		scratch = new([]Event)
+	}
+	events, err := appendEventArray((*scratch)[:0], body)
+	defer func() {
+		if cap(events) <= maxPooledEvents {
+			clear(events)
+			*scratch = events[:0]
+			eventsPool.Put(scratch)
+		}
+	}()
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
@@ -487,9 +517,20 @@ func (h *Handler) putBatch(w http.ResponseWriter, r *http.Request, body []byte) 
 		return
 	}
 
+	missing := 0
+	for i := range events {
+		if events[i].Id == "" {
+			missing++
+		}
+	}
+	ids := newEventIds(missing)
+
 	var groupNamespace string
 	for i := range events {
 		e := &events[i]
+		if e.Id == "" {
+			e.Id = ids.next()
+		}
 
 		if e.ResponseSubject != "" {
 			http.Error(w, "batch items must not have response subject", http.StatusBadRequest)
@@ -529,50 +570,66 @@ func (h *Handler) putBatch(w http.ResponseWriter, r *http.Request, body []byte) 
 	w.WriteHeader(http.StatusAccepted)
 }
 
+// eventsPool recycles the event slices of batch requests.
+var eventsPool sync.Pool // *[]Event
+
+// maxPooledEvents bounds the slices kept in eventsPool.
+const maxPooledEvents = 1024
+
 // parseEventArray parses a JSON array of events. Payloads must be valid
 // JSON, as the batch endpoint has always required.
 func parseEventArray(b []byte) ([]Event, error) {
+	return appendEventArray(nil, b)
+}
+
+// appendEventArray is parseEventArray appending to events, which is returned
+// even on error so the caller can recycle it.
+func appendEventArray(events []Event, b []byte) ([]Event, error) {
 	pos := skipWhitespace(b, 0)
 	if pos >= len(b) || b[pos] != '[' {
-		return nil, errors.New("expected an array of events")
+		return events, errors.New("expected an array of events")
 	}
 	pos = skipWhitespace(b, pos+1)
 
-	var events []Event
 	if pos < len(b) && b[pos] == ']' {
 		pos++
 	} else {
 		for {
-			var e Event
-			n, err := tryParseEvent(b[pos:], &e)
+			i := len(events)
+			events = append(events, Event{})
+			e := &events[i]
+			if i > 0 {
+				// batches usually repeat the subject
+				e.Subject = events[i-1].Subject
+			}
+			n, err := tryParseEvent(b[pos:], e)
 			if err != nil {
 				if errors.Is(err, io.ErrUnexpectedEOF) {
 					err = errors.New("incomplete event")
 				}
-				return nil, fmt.Errorf("event %d: %w", len(events), err)
+				return events, fmt.Errorf("event %d: %w", i, err)
 			}
 			if len(e.Payload) > 0 && !json.Valid(e.Payload) {
-				return nil, fmt.Errorf("event %d: payload is not valid JSON", len(events))
+				return events, fmt.Errorf("event %d: payload is not valid JSON", i)
 			}
-			events = append(events, e)
 
 			pos = skipWhitespace(b, pos+n)
 			if pos >= len(b) {
-				return nil, errors.New("incomplete array of events")
+				return events, errors.New("incomplete array of events")
 			}
 			if b[pos] == ']' {
 				pos++
 				break
 			}
 			if b[pos] != ',' {
-				return nil, errors.New("expected comma or closing bracket")
+				return events, errors.New("expected comma or closing bracket")
 			}
 			pos = skipWhitespace(b, pos+1)
 		}
 	}
 
 	if skipWhitespace(b, pos) != len(b) {
-		return nil, errors.New("unexpected data after the array of events")
+		return events, errors.New("unexpected data after the array of events")
 	}
 	return events, nil
 }
@@ -629,9 +686,15 @@ func (h *Handler) putSingle(w http.ResponseWriter, r *http.Request, body []byte)
 	// assign with pre-canonicalized keys: Set would canonicalize (and
 	// allocate) the upper-case header names on every request
 	hdr := w.Header()
-	hdr[canonicalEventId] = []string{event.Id}
-	hdr[canonicalEventCreatedAt] = []string{event.CreatedAt.Format(time.RFC3339Nano)}
-	hdr[canonicalEventIndex] = []string{strconv.FormatInt(eventIndex, 10)}
+	// the three values share one slice and two strings
+	var scratch [64]byte
+	text := event.CreatedAt.AppendFormat(scratch[:0], time.RFC3339Nano)
+	split := len(text)
+	joined := string(strconv.AppendInt(text, eventIndex, 10))
+	vals := []string{event.Id, joined[:split], joined[split:]}
+	hdr[canonicalEventId] = vals[0:1:1]
+	hdr[canonicalEventCreatedAt] = vals[1:2:2]
+	hdr[canonicalEventIndex] = vals[2:3:3]
 	w.WriteHeader(http.StatusAccepted)
 }
 
@@ -686,7 +749,7 @@ func (h *Handler) Get(w http.ResponseWriter, r *http.Request) {
 	if namespace == busNamespace {
 		// one inbox consumer per request/reply call: keep it out of info logs
 		logger.DebugContext(ctx, "new inbox consumer", "id", id, "subject", subject)
-		h.getInbox(w, r, id, subject)
+		h.getInbox(w, r, id, subject, max(defaultInt(qs.Get("limit"), 0), 0))
 		logger.DebugContext(ctx, "inbox consumer closed", "id", id)
 		return
 	}
@@ -908,8 +971,10 @@ func deliverManualAck(
 }
 
 // getInbox streams in-memory inbox events (_bus_.* subjects) to the consumer.
-// Inbox subjects are exact (no wildcards) and acking is not applicable.
-func (h *Handler) getInbox(w http.ResponseWriter, r *http.Request, id string, subject string) {
+// Inbox subjects are exact (no wildcards) and acking is not applicable. With
+// a positive limit the response ends after that many events, so the client
+// can reuse the connection.
+func (h *Handler) getInbox(w http.ResponseWriter, r *http.Request, id string, subject string, limit int) {
 	ctx := r.Context()
 
 	if strings.ContainsAny(subject, "*>") {
@@ -917,10 +982,13 @@ func (h *Handler) getInbox(w http.ResponseWriter, r *http.Request, id string, su
 		return
 	}
 
-	ch := h.inbox.subscribe(subject)
+	ch := h.inbox.subscribe(subject, limit)
 	defer h.inbox.unsubscribe(subject, ch)
 
 	w.Header()[canonicalConsumerId] = []string{id}
+	if limit > 0 {
+		w.Header()[canonicalInboxLimit] = []string{strconv.Itoa(limit)}
+	}
 
 	pusher, err := sse.CreateHttpPusher(w,
 		sse.WithHttpPusherPingDuration(DefaultSsePingTimeout),
@@ -932,13 +1000,23 @@ func (h *Handler) getInbox(w http.ResponseWriter, r *http.Request, id string, su
 	}
 	defer pusher.Close()
 
-	for {
+	for sent := 1; ; sent++ {
 		select {
 		case <-ctx.Done():
 			return
 		case msg := <-ch:
-			if err := pusher.Push(&sse.Message{Id: msg.id, Event: msgType, Data: msg.data}); err != nil {
+			last := sent == limit
+			push := pusher.Push
+			if last && len(msg.data) <= inboxCoalesceSize {
+				// leave it buffered: returning flushes it together with the
+				// end of the response, in one packet
+				push = pusher.WriteMsg
+			}
+			if err := push(&sse.Message{Id: msg.id, Event: msgType, Data: msg.data}); err != nil {
 				logger.WarnContext(ctx, "failed to push inbox message to consumer", "error", err, "event_id", msg.id, "consumer_id", id)
+				return
+			}
+			if last {
 				return
 			}
 		}
@@ -1169,6 +1247,7 @@ var (
 	canonicalEventCreatedAt = http.CanonicalHeaderKey(HeaderEventCreatedAt)
 	canonicalEventIndex     = http.CanonicalHeaderKey(HeaderEventIndex)
 	canonicalConsumerId     = http.CanonicalHeaderKey(HeaderConsumerId)
+	canonicalInboxLimit     = http.CanonicalHeaderKey(headerInboxLimit)
 
 	// shared, never mutated: Header.Set replaces and Header.Add reallocates
 	// (every slice has len == cap)
@@ -1242,6 +1321,10 @@ func stringValue(b []byte) ([]byte, int, error) {
 // the raw record bytes are forwarded to the consumer as-is, so only these
 // two fields are ever needed server side.
 func scanIdSubject(b []byte) (id []byte, subject []byte, err error) {
+	if id, subject, ok := scanCompact(b); ok {
+		return id, subject, nil
+	}
+
 	pos := 0
 
 	skipWs := func() {
@@ -1333,13 +1416,55 @@ func scanIdSubject(b []byte) (id []byte, subject []byte, err error) {
 	return nil, nil, errors.New("event record missing id or subject")
 }
 
+// scanCompact is scanIdSubject for the layout appendJSON writes: no
+// whitespace, the id first and only trace_id and key before the subject. It
+// reports false for anything else, including escaped values.
+func scanCompact(b []byte) (id []byte, subject []byte, ok bool) {
+	if id, b, ok = cutField(b, `{"id":"`); !ok {
+		return nil, nil, false
+	}
+	if subject, _, ok = cutField(b, `,"subject":"`); ok {
+		return id, subject, true
+	}
+	if _, rest, ok := cutField(b, `,"trace_id":"`); ok {
+		b = rest
+	}
+	if _, rest, ok := cutField(b, `,"key":"`); ok {
+		b = rest
+	}
+	subject, _, ok = cutField(b, `,"subject":"`)
+	return id, subject, ok
+}
+
+// cutField returns the unescaped string value that follows prefix at the
+// start of b, and what comes after its closing quote.
+func cutField(b []byte, prefix string) (val []byte, rest []byte, ok bool) {
+	if len(b) < len(prefix) || string(b[:len(prefix)]) != prefix {
+		return nil, b, false
+	}
+	b = b[len(prefix):]
+	n := bytes.IndexByte(b, '"')
+	if n < 0 || bytes.IndexByte(b[:n], '\\') >= 0 {
+		return nil, b, false
+	}
+	return b[:n], b[n+1:], true
+}
+
 // skipString returns the length of the JSON string at the start of b,
 // including its quotes, without decoding it.
 func skipString(b []byte) (int, error) {
 	if len(b) == 0 || b[0] != '"' {
 		return 0, errors.New("expected string")
 	}
-	for i := 1; i < len(b); i++ {
+	end := bytes.IndexByte(b[1:], '"')
+	if end < 0 {
+		return 0, io.ErrUnexpectedEOF
+	}
+	esc := bytes.IndexByte(b[1:end+1], '\\')
+	if esc < 0 {
+		return end + 2, nil
+	}
+	for i := esc + 1; i < len(b); i++ {
 		switch b[i] {
 		case '\\':
 			i++
@@ -1362,29 +1487,23 @@ func skipJSONValue(b []byte) (int, error) {
 
 	case '{', '[':
 		depth := 0
-		inString := false
 		pos := 0
 		for pos < len(b) {
-			c := b[pos]
-			if inString {
-				switch c {
-				case '\\':
-					pos++
-				case '"':
-					inString = false
+			switch b[pos] {
+			case '{', '[':
+				depth++
+			case '}', ']':
+				depth--
+				if depth == 0 {
+					return pos + 1, nil
 				}
-			} else {
-				switch c {
-				case '{', '[':
-					depth++
-				case '}', ']':
-					depth--
-					if depth == 0 {
-						return pos + 1, nil
-					}
-				case '"':
-					inString = true
+			case '"':
+				n, err := skipString(b[pos:])
+				if err != nil {
+					return 0, err
 				}
+				pos += n
+				continue
 			}
 			pos++
 		}

@@ -265,19 +265,12 @@ func parseString(b []byte) (string, int, error) {
 	}
 
 	// fast path: no escape sequences before the closing quote
-	hasEscape := false
-	for i := 1; i < len(b); i++ {
-		c := b[i]
-		if c == '"' {
-			return string(b[1:i]), i + 1, nil
-		}
-		if c == '\\' {
-			hasEscape = true
-			break
-		}
-	}
-	if !hasEscape {
+	end := bytes.IndexByte(b[1:], '"')
+	if end < 0 {
 		return "", 0, io.ErrUnexpectedEOF
+	}
+	if raw := b[1 : end+1]; bytes.IndexByte(raw, '\\') < 0 {
+		return string(raw), end + 2, nil
 	}
 
 	pos := 1
@@ -346,8 +339,36 @@ func parseString(b []byte) (string, int, error) {
 	return "", 0, io.ErrUnexpectedEOF
 }
 
+// parseStringHint is parseString returning hint itself, without allocating,
+// when the encoded string has the same contents.
+func parseStringHint(b []byte, hint string) (string, int, error) {
+	if n := len(hint); n > 0 && len(b) >= n+2 && b[0] == '"' && b[n+1] == '"' &&
+		string(b[1:n+1]) == hint && strings.IndexByte(hint, '\\') < 0 && strings.IndexByte(hint, '"') < 0 {
+		return hint, n + 2, nil
+	}
+	return parseString(b)
+}
+
+// parseTimestamp parses a JSON string holding an RFC 3339 timestamp.
+func parseTimestamp(b []byte) (time.Time, int, error) {
+	val, n, err := stringValue(b)
+	if err != nil {
+		return time.Time{}, 0, err
+	}
+	// what a publisher sends when it leaves the timestamp to the server
+	if string(val) == "0001-01-01T00:00:00Z" {
+		return time.Time{}, n, nil
+	}
+	t, err := time.Parse(time.RFC3339, unsafeString(val))
+	if err != nil {
+		return time.Time{}, 0, errors.New("invalid timestamp format")
+	}
+	return t, n, nil
+}
+
 // tryParseEvent attempts to parse a single JSON event from the provided
-// buffer. If the buffer contains a complete event, it fills the provided
+// buffer. The Id and Subject already in out are used as hints: when the
+// event has the same values, those strings are reused. If the buffer contains a complete event, it fills the provided
 // target Event fields and returns the number of bytes consumed.
 // If the buffer ends while parsing, it returns io.ErrUnexpectedEOF. Any
 // other parse error is returned directly.
@@ -425,7 +446,7 @@ func tryParseEvent(b []byte, out *Event) (int, error) {
 		// converting in the switch operand does not allocate
 		switch string(fieldName) {
 		case "id":
-			val, newPos, err := parseString(b[pos:])
+			val, newPos, err := parseStringHint(b[pos:], out.Id)
 			if err != nil {
 				return 0, err
 			}
@@ -449,7 +470,7 @@ func tryParseEvent(b []byte, out *Event) (int, error) {
 			pos += newPos
 
 		case "subject":
-			val, newPos, err := parseString(b[pos:])
+			val, newPos, err := parseStringHint(b[pos:], out.Subject)
 			if err != nil {
 				return 0, err
 			}
@@ -465,14 +486,9 @@ func tryParseEvent(b []byte, out *Event) (int, error) {
 			pos += newPos
 
 		case "created_at":
-			val, newPos, err := parseString(b[pos:])
+			t, newPos, err := parseTimestamp(b[pos:])
 			if err != nil {
 				return 0, err
-			}
-			// Parse ISO 8601 timestamp
-			t, err := time.Parse(time.RFC3339, val)
-			if err != nil {
-				return 0, errors.New("invalid timestamp format")
 			}
 			te.CreatedAt = t
 			pos += newPos
@@ -678,8 +694,9 @@ type putOpt struct {
 	confirmCount int
 
 	// batch support
-	batch    []Event
-	hasBatch bool
+	batch     []Event
+	hasBatch  bool
+	batchItem *putOpt // scratch shared by the Batch items of one Put
 }
 
 type PutOpt interface {
@@ -898,7 +915,13 @@ func Batch(opts ...PutOpt) PutOpt {
 		p.hasBatch = true
 
 		// Apply provided opts to a temporary putOpt to validate what they try to set
-		temp := &putOpt{}
+		temp := p.batchItem
+		if temp == nil {
+			temp = &putOpt{}
+			p.batchItem = temp
+		} else {
+			*temp = putOpt{}
+		}
 		for _, o := range opts {
 			if err := o.configurePut(temp); err != nil {
 				return err
@@ -1006,8 +1029,9 @@ func (d *dataOpt) marshalPayload() (json.RawMessage, error) {
 // marshalString handles string values.
 // If the string is valid JSON, it's used as-is, otherwise it's encoded as a JSON string.
 func (d *dataOpt) marshalString(s string) (json.RawMessage, error) {
-	if json.Valid([]byte(s)) {
-		return json.RawMessage(s), nil
+	b := []byte(s)
+	if json.Valid(b) {
+		return b, nil
 	}
 	return json.Marshal(s)
 }

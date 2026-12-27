@@ -316,6 +316,7 @@ Subjects under the reserved `_bus_` namespace are ephemeral inbox subjects used 
 - Events published to `_bus_.*` are routed **in memory** to consumers connected to that exact subject at that moment; they are **not persisted** to the events log.
 - Subscribe to the inbox subject **before** publishing the request; there is no replay for inbox subjects (`start` is ignored).
 - Wildcards are not allowed in inbox subjects.
+- `limit=N` ends the response after `N` events, so the client can reuse the connection. The server echoes it in the `X-BUS-INBOX-LIMIT` response header.
 - The `_bus_` namespace does not need to be (and cannot be) declared at server startup.
 
 This keeps request/reply latency constant regardless of history size and prevents the log from growing with transient replies.

@@ -1,6 +1,7 @@
 package bus
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"errors"
@@ -9,9 +10,12 @@ import (
 	"iter"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
+	"unsafe"
 
 	"ella.to/sse"
 )
@@ -34,6 +38,10 @@ func (c *Client) Put(ctx context.Context, opts ...PutOpt) *Response {
 	for _, o := range opts {
 		if err := o.configurePut(opt); err != nil {
 			return &Response{err: err}
+		}
+		if len(opt.batch) == 1 && cap(opt.batch) < len(opts) {
+			// every option of a batch Put is one item
+			opt.batch = slices.Grow(opt.batch, len(opts)-1)
 		}
 	}
 
@@ -93,11 +101,7 @@ func (c *Client) Put(ctx context.Context, opts ...PutOpt) *Response {
 		replyCtx, cancelReplies := context.WithCancel(ctx)
 		defer cancelReplies()
 
-		replies = c.Get(
-			replyCtx,
-			WithSubject(opt.event.ResponseSubject),
-			WithAckStrategy(AckNone),
-		)
+		replies = c.replies(replyCtx, cancelReplies, opt.event.ResponseSubject, max(opt.confirmCount, 1))
 	}
 
 	body := opt.event.appendJSON(make([]byte, 0, 256+len(opt.event.Payload)))
@@ -211,6 +215,13 @@ func (c *Client) Get(ctx context.Context, opts ...GetOpt) iter.Seq2[*Event, erro
 		})
 	}
 
+	// the server drops acks of consumers that did not ask for manual acking,
+	// so do not spend a round trip on them
+	var acker Acker = noopAcker{}
+	if opt.ackStrategy == AckManual {
+		acker = c
+	}
+
 	// The connection is opened before iteration starts (Put relies on the
 	// subscription existing before it publishes), so it must also be
 	// released if the caller never ranges over the result.
@@ -221,6 +232,7 @@ func (c *Client) Get(ctx context.Context, opts ...GetOpt) iter.Seq2[*Event, erro
 		defer func() { _ = httpReceiver.Close() }()
 
 		var msg sse.Message
+		var subject string // of the last event
 
 		for {
 			if err := httpReceiver.ReceiveInto(&msg); err != nil {
@@ -241,19 +253,14 @@ func (c *Client) Get(ctx context.Context, opts ...GetOpt) iter.Seq2[*Event, erro
 					continue
 				}
 
-				// Every event owns its bytes: Payload aliases data, so events
-				// stay valid after the next one arrives, and a malformed event
-				// cannot affect the ones after it.
-				event := &Event{acker: c, putter: c}
-				if _, err := tryParseEvent([]byte(msg.Data), event); err != nil {
-					if errors.Is(err, io.ErrUnexpectedEOF) {
-						err = errors.New("incomplete event")
-					}
-					if !yield(nil, fmt.Errorf("failed to parse event '%s': %w", msg.Data, err)) {
+				event, err := c.parseMessage(&msg, subject, acker)
+				if err != nil {
+					if !yield(nil, err) {
 						return
 					}
 					continue
 				}
+				subject = event.Subject
 
 				// re-read on every event: a transparent reconnect may have
 				// changed the consumer id, and acks must target the current
@@ -278,6 +285,132 @@ func (c *Client) Get(ctx context.Context, opts ...GetOpt) iter.Seq2[*Event, erro
 			}
 		}
 	}
+}
+
+// noopAcker acks the events of consumers that do not use manual acking.
+type noopAcker struct{}
+
+func (noopAcker) Ack(ctx context.Context, consumerId string, eventId string) error {
+	return ctx.Err()
+}
+
+// parseMessage decodes the event carried by msg. subject is the expected
+// subject: when it is right, its string is shared instead of allocated.
+//
+// Every event owns its bytes: Payload aliases msg.Data, which the receiver
+// allocates per message and nothing else refers to.
+func (c *Client) parseMessage(msg *sse.Message, subject string, acker Acker) (*Event, error) {
+	event := &Event{Id: msg.Id, Subject: subject, acker: acker, putter: c}
+	if _, err := tryParseEvent(unsafeBytes(msg.Data), event); err != nil {
+		if errors.Is(err, io.ErrUnexpectedEOF) {
+			err = errors.New("incomplete event")
+		}
+		return nil, fmt.Errorf("failed to parse event '%s': %w", msg.Data, err)
+	}
+	return event, nil
+}
+
+// replies subscribes to an inbox subject and returns its next n events. The
+// server ends the response after the last one, which leaves the connection
+// reusable; a plain Get can only stop by closing it. If the stream cannot be
+// opened or drops, replies falls back to Get, which retries and reconnects.
+func (c *Client) replies(ctx context.Context, cancel context.CancelFunc, subject string, n int) iter.Seq2[*Event, error] {
+	fallback := func() iter.Seq2[*Event, error] {
+		return c.Get(ctx, WithSubject(subject), WithAckStrategy(AckNone))
+	}
+
+	resp, err := c.openInbox(ctx, subject, n)
+	if err != nil {
+		return fallback()
+	}
+
+	return func(yield func(*Event, error) bool) {
+		defer resp.Body.Close()
+
+		br := inboxReaders.Get().(*bufio.Reader)
+		br.Reset(io.LimitReader(resp.Body, maxInboxStream))
+		defer func() {
+			br.Reset(nil)
+			inboxReaders.Put(br)
+		}()
+
+		for n > 0 {
+			msg, err := sse.ReadMessage(br)
+			if err != nil {
+				if ctx.Err() != nil {
+					yield(nil, ctx.Err())
+					return
+				}
+				resp.Body.Close()
+				for event, err := range fallback() {
+					if !yield(event, err) {
+						return
+					}
+				}
+				return
+			}
+
+			switch msg.Event {
+			case msgType:
+				n--
+				if n == 0 && resp.Header.Get(headerInboxLimit) != "" {
+					// read the end of the response, sent along with the last
+					// event, so the connection goes back to the pool
+					stop := time.AfterFunc(time.Second, cancel)
+					_, _ = br.ReadByte()
+					stop.Stop()
+				}
+				event, err := c.parseMessage(msg, subject, noopAcker{})
+				if err == nil {
+					event.consumerId = resp.Header.Get(HeaderConsumerId)
+				}
+				if !yield(event, err) {
+					return
+				}
+			case errorType:
+				if !yield(nil, errors.New(msg.Data)) {
+					return
+				}
+			case doneType:
+				return
+			}
+		}
+	}
+}
+
+// maxInboxStream bounds how much one inbox subscription reads before it is
+// reopened.
+const maxInboxStream = 64 << 20
+
+var inboxReaders = sync.Pool{
+	New: func() any { return bufio.NewReaderSize(nil, 4096) },
+}
+
+// openInbox opens a subscription to an inbox subject for n events.
+func (c *Client) openInbox(ctx context.Context, subject string, n int) (*http.Response, error) {
+	inboxURL := c.host + "?subject=" + url.QueryEscape(subject) + "&limit=" + strconv.Itoa(n)
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, inboxURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Accept", "text/event-stream")
+	req.Header.Set("Cache-Control", "no-cache")
+
+	resp, err := c.stream.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		resp.Body.Close()
+		return nil, fmt.Errorf("unexpected status code: %d", resp.StatusCode)
+	}
+	return resp, nil
+}
+
+// unsafeBytes views s as a byte slice.
+func unsafeBytes(s string) []byte {
+	return unsafe.Slice(unsafe.StringData(s), len(s))
 }
 
 // PUT /ack?consumer_id=...&event_id=...
