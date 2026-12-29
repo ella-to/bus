@@ -17,7 +17,8 @@ ARG GIT_COMMIT
 ARG VERSION
 
 ## BUILD API 
-RUN go build -ldflags="-w -s -X main.GitCommit=${GIT_COMMIT} -X main.Version=${VERSION}" -o ./bin/bus cmd/bus/main.go
+# VERSION is optional: without it, the version in bus.go is used
+RUN go build -ldflags="-w -s -X ella.to/bus.GitCommit=${GIT_COMMIT} ${VERSION:+-X ella.to/bus.Version=${VERSION}}" -o ./bin/bus cmd/bus/main.go
 
 ###############################################################################
 ### run stage
