@@ -2,8 +2,11 @@ package bus
 
 import (
 	"bytes"
+	"encoding/hex"
 	"io"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -635,9 +638,158 @@ func TestEncryption_RecordCodecMatchesStream(t *testing.T) {
 	}
 }
 
+// Logs encrypted by v0.6.5 and older must stay readable.
+func TestEncryption_DecodesLegacyRecords(t *testing.T) {
+	const (
+		// written by v0.6.5 with secret "secret" and block size 16
+		record = "7645bd71b92e4371a5426bd5dfb9adbaab9c752ead7474ef53802b9cfb2296e657f887edbac2e390f80b9ce5c7ac18811270498a98a770c24cafc77cad330ede6b2191c4a2e8594239cd46b43e56363cc8a03bc29db593e9102454c700c138e37f8631bd26cb96d091957018489a5d5cd7ce6b41630559097d0ee23b05c45171b5219e0579f085969bb80fe0f5feabf75d22c98adfbc3b4eb55a4984561b59c5f866b4c90091"
+		want   = `{"id":"e_1","subject":"a.b","payload":{"n":1}}`
+	)
+	cipher, err := hex.DecodeString(record)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	enc := NewEncryption("secret", 16)
+	if got, err := enc.DecodeRecord(nil, cipher); err != nil || string(got) != want {
+		t.Fatalf("DecodeRecord() = %q, %v", got, err)
+	}
+	r, err := enc.Decode(bytes.NewReader(cipher))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := io.ReadAll(r); err != nil || string(got) != want {
+		t.Fatalf("Decode() = %q, %v", got, err)
+	}
+
+	if _, err := NewEncryption("other", 16).DecodeRecord(nil, cipher); err == nil {
+		t.Fatal("expected an error for the wrong key")
+	}
+	cipher[len(cipher)-1] ^= 1
+	if _, err := enc.DecodeRecord(nil, cipher); err == nil {
+		t.Fatal("expected an error for a changed record")
+	}
+}
+
+func TestEncryption_RejectsChangedRecords(t *testing.T) {
+	enc := NewEncryption("secret", 16)
+	cipher, err := enc.EncodeRecord(nil, bytes.Repeat([]byte("p"), 40))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range cipher {
+		changed := bytes.Clone(cipher)
+		changed[i] ^= 1
+		if _, err := enc.DecodeRecord(nil, changed); err == nil {
+			t.Fatalf("a change at byte %d was not detected", i)
+		}
+	}
+	for n := range cipher {
+		if n == 0 {
+			continue // an empty legacy record
+		}
+		if _, err := enc.DecodeRecord(nil, cipher[:n]); err == nil {
+			t.Fatalf("a record cut to %d bytes was not detected", n)
+		}
+	}
+
+	const block = 16 + 28
+	swapped := slices.Concat(cipher[:recordHeader], cipher[recordHeader+block:recordHeader+2*block],
+		cipher[recordHeader:recordHeader+block], cipher[recordHeader+2*block:])
+	if _, err := enc.DecodeRecord(nil, swapped); err == nil {
+		t.Fatal("swapped blocks were not detected")
+	}
+}
+
+func TestEncryption_AppendsToDst(t *testing.T) {
+	enc := NewEncryption("secret", 16)
+	cipher, err := enc.EncodeRecord([]byte("head"), []byte("payload"))
+	if err != nil || !bytes.HasPrefix(cipher, []byte("head")) {
+		t.Fatalf("EncodeRecord() = %q, %v", cipher, err)
+	}
+	plain, err := enc.DecodeRecord([]byte("head"), cipher[len("head"):])
+	if err != nil || string(plain) != "headpayload" {
+		t.Fatalf("DecodeRecord() = %q, %v", plain, err)
+	}
+}
+
+func TestEncryption_RotatesKeys(t *testing.T) {
+	enc := NewEncryption("secret", 16)
+	seal := func() []byte {
+		cipher, err := enc.EncodeRecord(nil, []byte("payload"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cipher
+	}
+	salt := func(record []byte) string { return string(record[len(recordMagic):recordHeader]) }
+
+	first, second := seal(), seal()
+	if salt(first) != salt(second) {
+		t.Fatal("consecutive records should share a key")
+	}
+	enc.sealKey.Load().blocks.Store(maxBlocksPerKey)
+	third := seal()
+	if salt(third) == salt(first) {
+		t.Fatal("a used up key was not replaced")
+	}
+	// a reader that shares nothing but the secret opens all of them
+	reader := NewEncryption("secret", 16)
+	for i, record := range [][]byte{first, third, second} {
+		if got, err := reader.DecodeRecord(nil, record); err != nil || string(got) != "payload" {
+			t.Fatalf("record %d: %q, %v", i, got, err)
+		}
+	}
+}
+
+// Handlers share one Encryption between all namespaces and consumers.
+func TestEncryption_ConcurrentUse(t *testing.T) {
+	enc := NewEncryption("secret", 16)
+	var wg sync.WaitGroup
+	for g := range 8 {
+		wg.Go(func() {
+			plain := bytes.Repeat([]byte{byte('a' + g)}, 40)
+			for i := range 200 {
+				if i%50 == 0 {
+					if k := enc.sealKey.Load(); k != nil {
+						k.blocks.Store(maxBlocksPerKey)
+					}
+				}
+				cipher, err := enc.EncodeRecord(nil, plain)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				if got, err := enc.DecodeRecord(nil, cipher); err != nil || !bytes.Equal(got, plain) {
+					t.Errorf("round trip: %q, %v", got, err)
+					return
+				}
+			}
+		})
+	}
+	wg.Wait()
+}
+
 func BenchmarkEncryption_RecordRoundTrip_1KB(b *testing.B) {
 	enc := NewEncryption("secret", 4096)
 	plain := bytes.Repeat([]byte("p"), 1024)
+	var cipher, out []byte
+	b.ReportAllocs()
+	b.SetBytes(int64(len(plain)))
+	for b.Loop() {
+		var err error
+		if cipher, err = enc.EncodeRecord(cipher[:0], plain); err != nil {
+			b.Fatal(err)
+		}
+		if out, err = enc.DecodeRecord(out[:0], cipher); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+func BenchmarkEncryption_RecordRoundTrip_150B(b *testing.B) {
+	enc := NewEncryption("secret", 4096)
+	plain := bytes.Repeat([]byte("p"), 150)
 	var cipher, out []byte
 	b.ReportAllocs()
 	b.SetBytes(int64(len(plain)))
