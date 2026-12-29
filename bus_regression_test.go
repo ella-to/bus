@@ -206,7 +206,9 @@ func TestRequestReply(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	// responder
+	// The reply can reach the requester before the responder's Ack returns,
+	// so the test waits for it before it cancels ctx.
+	replied := make(chan error, 1)
 	go func() {
 		for event, err := range client.Get(
 			ctx,
@@ -217,10 +219,8 @@ func TestRequestReply(t *testing.T) {
 			if err != nil {
 				return
 			}
-			if err := event.Ack(ctx, bus.WithData(map[string]string{"reply": "pong"})); err != nil {
-				t.Errorf("failed to reply: %s", err)
-				return
-			}
+			replied <- event.Ack(ctx, bus.WithData(map[string]string{"reply": "pong"}))
+			return
 		}
 	}()
 
@@ -239,6 +239,9 @@ func TestRequestReply(t *testing.T) {
 	}
 	if reply["reply"] != "pong" {
 		t.Fatalf("expected reply 'pong', got %q", reply["reply"])
+	}
+	if err := <-replied; err != nil {
+		t.Fatalf("failed to reply: %s", err)
 	}
 }
 
