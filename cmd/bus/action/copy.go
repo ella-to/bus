@@ -146,12 +146,10 @@ func CopyCommand() *cli.Command {
 						return nil
 					}
 
+					// appended events are dropped unless they are saved
 					_, _, err = immutaDst.Append(timeoutCtx, dst, &event)
-					if err != nil {
-						return err
-					}
-
-					return nil
+					immutaDst.Save(dst, &err)
+					return err
 				}()
 				if errors.Is(err, io.EOF) {
 					break
