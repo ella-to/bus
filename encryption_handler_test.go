@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http/httptest"
+	"sync"
 	"testing"
 	"time"
 
@@ -52,11 +53,16 @@ func TestEncryptedPutGet(t *testing.T) {
 				}
 			}
 
+			// the last event can arrive before its Put returns: wait for the
+			// publisher before ctx is canceled
+			var wg sync.WaitGroup
+			defer wg.Wait()
+
 			if tc.name == "newest" {
-				go func() {
+				wg.Go(func() {
 					time.Sleep(200 * time.Millisecond)
 					publish()
-				}()
+				})
 			} else {
 				publish()
 			}

@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -381,8 +382,13 @@ func TestConcurrentManualAckStress(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
+	// the last event can arrive before its Put returns: wait for the
+	// producers before ctx is canceled
+	var wg sync.WaitGroup
+	defer wg.Wait()
+
 	for p := range producers {
-		go func(p int) {
+		wg.Go(func() {
 			for i := range perProducer {
 				err := client.Put(ctx,
 					bus.WithSubject(fmt.Sprintf("a.stress.p%d", p)),
@@ -393,7 +399,7 @@ func TestConcurrentManualAckStress(t *testing.T) {
 					return
 				}
 			}
-		}(p)
+		})
 	}
 
 	count := 0
