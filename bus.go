@@ -18,7 +18,7 @@ import (
 
 var (
 	// these variables are set during build time
-	Version   = "v0.6.2"
+	Version   = "v0.7.0"
 	GitCommit = ""
 	// the following variables are used in the project
 	msgType   = "msg"

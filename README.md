@@ -51,17 +51,17 @@ A lightweight, persistent message bus built for simplicity and performance. Perf
 
 **Go SDK:**
 ```bash
-go get ella.to/bus@v0.6.5
+go get ella.to/bus@v0.7.0
 ```
 
 **CLI:**
 ```bash
-go install ella.to/bus/cmd/bus@v0.6.5
+go install ella.to/bus/cmd/bus@v0.7.0
 ```
 
 **Docker:**
 ```bash
-docker pull ellato/bus:v0.6.5
+docker pull ellato/bus:v0.7.0
 ```
 
 ### 2. Start the Server
@@ -72,7 +72,7 @@ Using Docker Compose (recommended):
 cat > docker-compose.yml << 'EOF'
 services:
   bus:
-    image: ellato/bus:v0.6.5
+    image: ellato/bus:v0.7.0
     environment:
       - BUS_ADDR=0.0.0.0:2021
       - BUS_PATH=/storage/events.log
@@ -345,8 +345,30 @@ environment:
 - The secret key is hashed with SHA-256 to produce a 32-byte key, from which the keys that encrypt the records are derived
 - Block size affects performance: larger blocks = better throughput, more memory
 - Recommended block sizes: 4096 (default), 8192, or 16384
-- Logs encrypted by v0.6.5 or older (NaCl) stay readable with the same key and block size, and new events are appended to them in the new format. Older versions can't read the new events, so back up the data directory if you may need to downgrade
-- To re-encrypt an old log, stop the server and copy it to a new namespace: `bus copy --dir ./data --src app --src-secret-key "key" --dst app2 --dst-secret-key "key"`, then replace `app.log` with `app2.log`
+
+### ⚠️ Breaking change in v0.7.0
+
+v0.7.0 encrypts with a different algorithm: AES-256-GCM instead of NaCl (XSalsa20-Poly1305). The two formats are not compatible, so **v0.6.5 and older can't read anything encrypted by v0.7.0**. Logs that aren't encrypted are not affected.
+
+| Encrypted log | Read by v0.6.5 or older | Read by v0.7.0 |
+|---|---|---|
+| Written by v0.6.5 or older | ✅ | ✅ with the same secret key and block size |
+| Written by v0.7.0 | ❌ | ✅ |
+
+Before upgrading a server that uses encryption:
+
+1. **Stop the server and back up its data directory.** New events are added to the existing log in the new format, so once v0.7.0 has written to it, you can't go back to an older version without that backup.
+2. **Upgrade everything that opens the log files**, including the `bus` CLI (`bus copy` and `bus debug`). Clients that connect over HTTP are not affected.
+
+Old events stay in the old format. To re-encrypt them too, stop the server and copy the log to a new namespace, then replace `app.log` with `app2.log`:
+
+```bash
+bus copy --dir ./data --src app --src-secret-key "key" --dst app2 --dst-secret-key "key"
+```
+
+If you don't use the default block size, also pass `--src-block-size` and `--dst-block-size`.
+
+Go programs that import `ella.to/bus` need Go 1.27 or later from this version on.
 
 ---
 
@@ -475,7 +497,7 @@ them out of storage means request/reply latency does not grow with history.
 ```yaml
 services:
   bus:
-    image: ellato/bus:v0.6.5
+    image: ellato/bus:v0.7.0
     restart: unless-stopped
     environment:
       - BUS_ADDR=0.0.0.0:2021
