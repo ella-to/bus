@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http/httptest"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -85,8 +86,15 @@ func BenchmarkPutBatch100(b *testing.B) {
 
 // BenchmarkEndToEnd measures publish-to-receive round-trip for a single
 // consumer subscribed at newest.
-func BenchmarkEndToEnd(b *testing.B) {
-	client := createBenchServer(b, "BenchmarkEndToEnd")
+func BenchmarkEndToEnd(b *testing.B) { benchmarkEndToEnd(b, `{"n":1}`) }
+
+// BenchmarkEndToEnd64KB is BenchmarkEndToEnd with a large payload.
+func BenchmarkEndToEnd64KB(b *testing.B) {
+	benchmarkEndToEnd(b, `{"s":"`+strings.Repeat("x", 64<<10)+`"}`)
+}
+
+func benchmarkEndToEnd(b *testing.B, payload string) {
+	client := createBenchServer(b, b.Name())
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -107,7 +115,7 @@ func BenchmarkEndToEnd(b *testing.B) {
 
 	b.ReportAllocs()
 	for b.Loop() {
-		if err := client.Put(ctx, bus.WithSubject("a.b.c"), bus.WithData(`{"n":1}`)).Error(); err != nil {
+		if err := client.Put(ctx, bus.WithSubject("a.b.c"), bus.WithData(payload)).Error(); err != nil {
 			b.Fatal(err)
 		}
 		<-received

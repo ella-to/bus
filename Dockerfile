@@ -1,7 +1,7 @@
 ###############################################################################
 ### build stage 
 ###############################################################################
-FROM golang:1.26-alpine3.22 AS builder
+FROM golang:1.27-alpine3.23 AS builder
 
 ## INSTALL DEPENDENCIES
 RUN apk add --update --no-cache curl git make musl-dev gcc bash
@@ -22,7 +22,7 @@ RUN go build -ldflags="-w -s -X main.GitCommit=${GIT_COMMIT} -X main.Version=${V
 ###############################################################################
 ### run stage
 ###############################################################################
-FROM alpine:3.22
+FROM alpine:3.23
 COPY --from=builder /src/bin/bus ./bus
 
 EXPOSE 2021

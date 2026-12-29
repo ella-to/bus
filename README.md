@@ -36,7 +36,7 @@ A lightweight, persistent message bus built for simplicity and performance. Perf
 | 📦 **Persistent Storage** | Events are durably stored in append-only logs |
 | 🎯 **Pattern Matching** | Subscribe to `user.*`, `order.>`, or exact subjects |
 | 🔄 **Request/Reply** | Built-in RPC-style communication |
-| 🔐 **Encryption** | Optional at-rest encryption with NaCl |
+| 🔐 **Encryption** | Optional at-rest encryption with AES-256-GCM |
 | 🔁 **Redelivery** | Automatic retry for unacknowledged messages |
 | ✅ **Confirmations** | Wait for N consumers to acknowledge |
 | 🚫 **Duplicate Prevention** | Optional LRU cache with TTL to prevent duplicate events |
@@ -327,7 +327,7 @@ bus server --namespaces app --dup-size 1000 --dup-ttl 5m
 
 ## Encryption
 
-Bus supports optional at-rest encryption using NaCl (XSalsa20-Poly1305):
+Bus supports optional at-rest encryption using AES-256-GCM:
 
 ```bash
 # Enable encryption with a secret key
@@ -342,9 +342,11 @@ environment:
 ```
 
 **Notes:**
-- The secret key is hashed with SHA-256 to produce a 32-byte key
+- The secret key is hashed with SHA-256 to produce a 32-byte key, from which the keys that encrypt the records are derived
 - Block size affects performance: larger blocks = better throughput, more memory
 - Recommended block sizes: 4096 (default), 8192, or 16384
+- Logs encrypted by v0.6.5 or older (NaCl) stay readable with the same key and block size, and new events are appended to them in the new format. Older versions can't read the new events, so back up the data directory if you may need to downgrade
+- To re-encrypt an old log, stop the server and copy it to a new namespace: `bus copy --dir ./data --src app --src-secret-key "key" --dst app2 --dst-secret-key "key"`, then replace `app.log` with `app2.log`
 
 ---
 
