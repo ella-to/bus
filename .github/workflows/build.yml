@@ -1,0 +1,60 @@
+name: Bus
+
+on:
+  push:
+    tags:
+      - "v*"
+  # publishes the selected branch or tag as the given version
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to publish, for example v0.7.0"
+        required: true
+      latest:
+        description: "Also update the latest tag"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      IMAGE: ellato/bus
+      VERSION: ${{ inputs.version || github.ref_name }}
+      # a pushed tag always updates latest
+      LATEST: ${{ github.event_name == 'push' || inputs.latest }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Check version
+        run: |
+          if [[ ! "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::invalid version: $VERSION"
+            exit 1
+          fi
+
+      # the Dockerfile runs the tests
+      - name: Build
+        run: |
+          docker build \
+            --build-arg GIT_COMMIT="$(git rev-parse HEAD)" \
+            --build-arg VERSION="$VERSION" \
+            --progress=plain \
+            -t "$IMAGE:$VERSION" .
+          docker run --rm "$IMAGE:$VERSION" ./bus --version | grep -F "$VERSION"
+
+      - name: Push
+        env:
+          DOCKER_TOKEN: ${{ secrets.ELLA_DOCKER_TOKEN }}
+        run: |
+          echo "$DOCKER_TOKEN" | docker login -u ellato --password-stdin
+          docker push "$IMAGE:$VERSION"
+          if [[ "$LATEST" == "true" ]]; then
+            docker tag "$IMAGE:$VERSION" "$IMAGE:latest"
+            docker push "$IMAGE:latest"
+          fi
